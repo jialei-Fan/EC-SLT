@@ -1,0 +1,7 @@
+{
+  "model": "T_out = a * T + b",
+  "a": 0.25,
+  "b": -3.0,
+  "r2": 1.0,
+  "note": "\u5b9e\u9645\u4f7f\u7528\u65f6\u5efa\u8bae\u53d6 floor \u6216 round"
+}

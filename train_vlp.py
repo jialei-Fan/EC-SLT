@@ -166,7 +166,11 @@ def main(args, config):
     cudnn.benchmark = False # Since the input dim is dynamic.
 
     print(f"Creating dataset:")
-    tokenizer = MBartTokenizer.from_pretrained(config['model']['tokenizer'])
+    # tokenizer = MBartTokenizer.from_pretrained(config['model']['tokenizer'])
+    tokenizer = MBartTokenizer.from_pretrained(
+    config['model']['tokenizer'],
+    local_files_only=True
+)
 
     train_data = S2T_Dataset(path=config['data']['train_label_path'], tokenizer = tokenizer, config=config, args=args, phase='train')
     print(train_data)

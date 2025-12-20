@@ -42,11 +42,13 @@ import hpargparse
 # *metric
 from metrics import wer_list
 from sacrebleu.metrics import BLEU, CHRF, TER
-try:
-    from nlgeval import compute_metrics
-except:
-    print('Please install nlgeval package.')
+# try:
+#     from nlgeval import compute_metrics
+# except:
+#     print('Please install nlgeval package.')
 
+# 不再使用 nlgeval（避免 METEOR / Java 依赖）
+compute_metrics = None
 
 # *timm
 from timm.optim import create_optimizer
@@ -461,17 +463,17 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
     print('* BELU-4 {top1.global_avg:.3f} loss {losses.global_avg:.3f}'
           .format(top1=metric_logger.belu4, losses=metric_logger.loss))
     
-    if utils.is_main_process() and utils.get_world_size() == 1 and args.eval:
-        with open(args.output_dir+'/tmp_pres.txt','w') as f:
-            for i in range(len(tgt_pres)):
-                f.write(tgt_pres[i]+'\n')
-        with open(args.output_dir+'/tmp_refs.txt','w') as f:
-            for i in range(len(tgt_refs)):
-                f.write(tgt_refs[i]+'\n')
-        print('\n'+'*'*80)
-        metrics_dict = compute_metrics(hypothesis=args.output_dir+'/tmp_pres.txt',
-                           references=[args.output_dir+'/tmp_refs.txt'],no_skipthoughts=True,no_glove=True)
-        print('*'*80)
+    # if utils.is_main_process() and utils.get_world_size() == 1 and args.eval:
+    #     with open(args.output_dir+'/tmp_pres.txt','w') as f:
+    #         for i in range(len(tgt_pres)):
+    #             f.write(tgt_pres[i]+'\n')
+    #     with open(args.output_dir+'/tmp_refs.txt','w') as f:
+    #         for i in range(len(tgt_refs)):
+    #             f.write(tgt_refs[i]+'\n')
+    #     print('\n'+'*'*80)
+    #     metrics_dict = compute_metrics(hypothesis=args.output_dir+'/tmp_pres.txt',
+    #                        references=[args.output_dir+'/tmp_refs.txt'],no_skipthoughts=True,no_glove=True)
+    #     print('*'*80)
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 
 if __name__ == '__main__':
