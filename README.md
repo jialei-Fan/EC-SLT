@@ -1,85 +1,124 @@
-# [[ICCV'23](https://openaccess.thecvf.com/content/ICCV2023/html/Zhou_Gloss-Free_Sign_Language_Translation_Improving_from_Visual-Language_Pretraining_ICCV_2023_paper.html)] Gloss-free Sign Language Translation: Improving from Visual-Language Pretraining
+# 手语视频翻译推理脚本使用说明
 
-<a href="https://pytorch.org/get-started/locally/"><img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-ee4c2c?logo=pytorch&logoColor=white"></a>  [![report](https://img.shields.io/badge/ArXiv-Paper-red)](https://arxiv.org/abs/2307.14768)
+这个推理脚本 (`inference.py`) 可以让你使用预训练的GFSLT-VLP模型将手语视频翻译成文本句子。
 
-[![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/gloss-free-sign-language-translation/gloss-free-sign-language-translation-on)](https://paperswithcode.com/sota/gloss-free-sign-language-translation-on?p=gloss-free-sign-language-translation)
-[![PWC](https://img.shields.io/endpoint.svg?url=https://paperswithcode.com/badge/gloss-free-sign-language-translation/gloss-free-sign-language-translation-on-csl)](https://paperswithcode.com/sota/gloss-free-sign-language-translation-on-csl?p=gloss-free-sign-language-translation)
+## 依赖要求
 
-
-This repo is the official implementation of "Gloss-free Sign Language Translation: Improving from Visual-Language Pretraining" as well as the follow-ups. It currently includes code and models for the following tasks:
-
-> **Gloss-free Sign Language Translation**: Included in this repo.
-
-> **Visual-Language Pre-training in SLT Tasks.**: Included in this repo.
-
-<img src="./demo/slt_approach.gif" alt="" style="zoom: 60%;" />
-
-## NEWS
-
-***2023/12/26***
-
-1. One can use the official 12-layer Mbart decoder for text decoding by setting ```--decoder-type LLMD```. However, it is important to note that this requires pre-training using ```train_vlp.py```.
-
-## Installation
-
+确保你已经安装了所有必需的依赖：
 ```bash
-conda create -n gfslt python==3.8
-conda activate gfslt
-
-# Please install PyTorch according to your CUDA version.
 pip install -r requirements.txt
 ```
 
+## 使用方法
 
-## Getting Started
-<img src="./demo/pipeline.jpg" alt="" style="zoom: 60%;" />
+### 基本用法
 
-### Preparation
-Please refer to [pretrain_models](pretrain_models/README.md) to prepare MBart weight file and GFSLT model.
+#### 1. 从图片目录翻译（图片序列）
 
-### VLP Pretrain
-
-If the goal is to solely pre-train the Visual Encoder, the optimal approach would involve employing the fundamental visual-language alignment strategy. This method stands out as a straightforward and highly efficient means of SLT pre-training.
+如果你的手语视频以图片序列的形式存储在一个目录中：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 python -m torch.distributed.launch --nproc_per_node=4 --master_port=1236 --use_env train_vlp.py --batch-size 4 --epochs 80 --opt sgd --lr 0.01 --output_dir out/vlp  
+python inference.py \
+    --input /path/to/image/directory \
+    --input-type images \
+    --checkpoint /path/to/checkpoint.pth \
+    --config ./configs/config_gloss_free.yaml
 ```
 
-### VLP Pretrain V2
-If the objective is to simultaneously pre-train both the visual encoder and text decoder, the recommended approach is to adopt the VLP-V2 version. This version employs a methodology that combines Contrastive Language-Image Pretraining (CLIP) with masked self-supervised learning, resulting in the creation of pre-tasks that effectively bridge the semantic gap between visual and textual representations while also restoring masked sentences. Consequently, this integrated method enables the achievement of joint pre-training for the visual encoder and text decoder.
+#### 2. 从视频文件翻译
+
+如果你的手语视频是一个视频文件（如.mp4, .avi等）：
+
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 python -m torch.distributed.launch --nproc_per_node=4 --master_port=1236 --use_env train_vlp_v2.py --batch-size 4 --epochs 80 --opt sgd --lr 0.01 --output_dir out/vlp_v2 --training-refurbish True --noise-rate 0.15 --noise-type omit_last --random-shuffle False  
+python inference.py \
+    --input /path/to/video.mp4 \
+    --input-type video \
+    --checkpoint /path/to/checkpoint.pth \
+    --config ./configs/config_gloss_free.yaml
 ```
 
-### GFSLT-VLP
-Irrespective of the chosen pre-training strategy, when undertaking downstream sign language translation tasks, 
-you only need to utilize the --finetune hyperparameter to designate the relevant pre-trained model.
+### 参数说明
+
+- `--input` (必需): 输入视频文件路径或图片目录路径
+- `--input-type` (可选): 输入类型，`images`（图片目录）或`video`（视频文件），默认为`images`
+- `--checkpoint` (必需): 模型checkpoint路径（.pth文件）
+- `--config` (可选): 配置文件路径，默认为`./configs/config_gloss_free.yaml`
+- `--output` (可选): 输出文件路径，如果不指定则打印到stdout
+- `--device` (可选): 设备，`cuda`或`cpu`，默认为`cuda`
+- `--max-length` (可选): 最大视频帧数，默认为300
+- `--input-size` (可选): 输入图片尺寸，默认为224
+- `--resize` (可选): resize尺寸，默认为256
+- `--max-new-tokens` (可选): 最大生成token数，默认为150
+- `--num-beams` (可选): beam search的beam数，默认为4
+
+### 完整示例
+
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 python -m torch.distributed.launch --nproc_per_node=4 --master_port=1236 --use_env train_slt.py --batch-size 2 --epochs 200 --opt sgd --lr 0.01 --output_dir out/Gloss-Free \
---finetune ./out/vlp/checkpoint.pth 
+# 从图片目录翻译，保存结果到文件
+python inference.py \
+    --input ./test_video/images \
+    --input-type images \
+    --checkpoint ./out/Gloss_free/best_checkpoint.pth \
+    --config ./configs/config_gloss_free.yaml \
+    --output translation_result.txt \
+    --device cuda \
+    --max-new-tokens 150 \
+    --num-beams 4
+
+# 从视频文件翻译，直接打印结果
+python inference.py \
+    --input ./test_video.mp4 \
+    --input-type video \
+    --checkpoint out/Gloss_free/best_checkpoint.pth \
+    --config configs/config_gloss_free.yaml
 ```
 
-### Evaluation
-To obtain more accurate evaluation results and multiple metrics, including BLER-n, METEOR, ROUGE_L, and CIDEr, it is strongly recommended to perform a systematic evaluation with the following commands on a single GPU. 
-```bash
-CUDA_VISIBLE_DEVICES=0 python -m torch.distributed.launch --nproc_per_node=1 --master_port=1236 --use_env train_slt.py --batch-size 2 --epochs 200 --opt sgd --lr 0.01 --output_dir out/Gloss-Free --resume out/Gloss-Free/best_checkpoint.pth --eval 
+## 预训练模型路径配置
+
+脚本会自动检测配置文件中的模型路径。如果你的配置文件使用了绝对路径（如`/homedata/...`），脚本会尝试将其替换为相对路径（`./pretrain_models/...`）。
+
+确保你的预训练模型目录结构如下：
+
 ```
-However, to use these commands, you need to install the [nlgeval](https://github.com/Maluuba/nlg-eval) package, one can also refer to the [README.md](./metrics/README.md) for instructions on how to install it.
-
-## Citation
-
-If you find our work useful for your project, please consider citing the paper:
-
-```bibtex
-@InProceedings{Zhou_2023_ICCV,
-    author    = {Zhou, Benjia and Chen, Zhigang and Clap\'es, Albert and Wan, Jun and Liang, Yanyan and Escalera, Sergio and Lei, Zhen and Zhang, Du},
-    title     = {Gloss-Free Sign Language Translation: Improving from Visual-Language Pretraining},
-    booktitle = {Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)},
-    month     = {October},
-    year      = {2023},
-    pages     = {20871-20881}
-}
+pretrain_models/
+├── MBart_trimmed/
+│   ├── config.json
+│   ├── pytorch_model.bin
+│   ├── sentencepiece.bpe.model
+│   ├── special_tokens_map.json
+│   └── tokenizer_config.json
+└── mytran/
+    ├── config.json
+    └── pytorch_model.bin
 ```
 
-# LICENSE
-The code is released under the MIT license.
+## 注意事项
+
+1. **GPU推荐**: 建议使用GPU（`--device cuda`）进行推理，CPU推理会非常慢。
+2. **视频格式**: 支持的视频格式取决于OpenCV支持（通常包括.mp4, .avi, .mov等）。
+3. **图片格式**: 支持的图片格式包括.png, .jpg, .jpeg。
+4. **Checkpoint文件**: 确保checkpoint文件是训练完成后的模型权重文件（通常为`best_checkpoint.pth`或`checkpoint.pth`）。
+
+## 输出格式
+
+翻译结果会以文本形式输出，默认打印到stdout。如果指定了`--output`参数，结果会保存到指定文件中。
+
+## 故障排除
+
+1. **CUDA out of memory**: 如果遇到显存不足，可以尝试：
+   - 减小`--max-length`参数
+   - 减小`--input-size`参数
+   - 使用更小的模型
+
+2. **无法加载checkpoint**: 确保checkpoint路径正确，且文件完整。
+
+3. **无法读取视频/图片**: 检查文件路径是否正确，文件是否存在且格式支持。
+
+4. **配置文件错误**: 确保配置文件路径正确，且配置文件中指定的模型路径存在。
+
+cd /home/fan/project/GFSLT-VLP
+python collab_infer.py cloud \
+  --ip 0.0.0.0 --port 9002 \
+  --config configs/config_gloss_free.yaml \
+  --checkpoint out/Gloss_free/best_checkpoint.pth \
+  --device cuda
