@@ -526,7 +526,7 @@ def edge_run(
         print(f"[edge] 启动带宽监测客户端 (连接 {ip}:{monitor_port})...")
         bandwidth_value = multiprocessing.Value('d', 0.0)
         monitor_cli = MonitorClient(ip=ip, bandwidth_value=bandwidth_value, port=monitor_port)
-        monitor_cli.start()
+        monitor_cli.start() 
         monitor_cli.join()
         print(f"[edge] 测量到的带宽: {bandwidth_value.value:.2f} MB/s")
     
@@ -747,7 +747,7 @@ def parse_args():
     edge.add_argument(
         "--input-type",
         type=str,
-        default="images",
+        default="video",
         choices=["images", "video"],
         help="输入类型：images(图片目录) 或 video(视频文件)",
     )

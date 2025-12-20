@@ -84,14 +84,8 @@ class MonitorServer(Process):
 
 
     def run(self) -> None:
-        # 持续循环处理带宽测量请求
-        while True:
-            try:
-                self.start_server()
-            except Exception as e:
-                print(f"[MonitorServer] 错误: {e}，继续运行...")
-                import time
-                time.sleep(1)  # 出错后等待1秒再重试
+        # self.schedular()
+        self.start_server()
 
 
 
