@@ -1,5 +1,5 @@
 import time
-
+import socket
 import os
 import sys
 import torch
@@ -31,30 +31,26 @@ class MonitorClient(Process):
 
 
     def start_client(self) -> None:
-        # 传入的数据大小
         data = torch.rand((1, 3, 224, 224))
 
         while True:
             try:
-                # 与服务端进行连接 发生意外就一直尝试
-                conn = net_utils.get_socket_client(self.ip, self.port)
-                # 发送数据
-                net_utils.send_data(conn, data, "data", show=False)
+                conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                conn.settimeout(2.0)   # ★ 防止永久阻塞
+                conn.connect((self.ip, self.port))
 
-                # 插入一个break消息 防止粘包现象
+                net_utils.send_data(conn, data, "data", show=False)
                 net_utils.send_short_data(conn, "break", show=False)
 
-                # 直到接收到回应的数据时延 则退出循环
                 latency = net_utils.get_short_data(conn)
-                # print(f"monitor client get latency : {latency} MB/s ")
                 if latency is not None:
                     self.bandwidth_value.value = latency
                     net_utils.close_conn(conn)
                     break
-                time.sleep(1)
-            except ConnectionRefusedError:
-                pass
-                # print("[Errno 61] Connection refused, try again.")
+
+            except (ConnectionRefusedError, socket.timeout):
+                time.sleep(0.5)
+
 
     def schedular(self):
         # 使用定时机制 每隔一段时间后监测带宽

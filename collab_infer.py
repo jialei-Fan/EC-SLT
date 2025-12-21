@@ -27,6 +27,7 @@ import struct
 import time
 from pathlib import Path
 import multiprocessing
+import time
 
 import torch
 import yaml
@@ -40,8 +41,11 @@ from definition import *
 import utils as utils
 
 # 导入带宽监测模块
-from net.monitor_server import MonitorServer
+from net.monitor_server import MonitorServer, BandwidthMonitorProcess
 from net.monitor_client import MonitorClient
+
+# 导入自动划分模块
+from deployment import find_best_partition_point
 
 from torchvision import transforms
 from torch.nn.utils.rnn import pad_sequence
@@ -502,6 +506,7 @@ def edge_run(
     enable_bandwidth_monitor=True,
     monitor_port=9922,
     auto_partition=False,
+    cloud_device="cuda",
 ):
     """
     边缘端：根据 partition 参数决定执行到哪一阶段，然后把中间结果上传到云端。
@@ -517,18 +522,26 @@ def edge_run(
     Args:
         enable_bandwidth_monitor: 是否启用带宽监测
         monitor_port: 带宽监测服务端口
-        auto_partition: 是否根据带宽自动选择 partition（暂未实现）
+        auto_partition: 是否根据带宽自动选择 partition（如果启用，会忽略 partition 参数）
+        cloud_device: 云端设备类型（用于自动划分计算）
     """
     # 启动带宽监测客户端（如果启用）
     bandwidth_value = None
     monitor_cli = None
+    measured_bandwidth = None
     if enable_bandwidth_monitor:
         print(f"[edge] 启动带宽监测客户端 (连接 {ip}:{monitor_port})...")
         bandwidth_value = multiprocessing.Value('d', 0.0)
         monitor_cli = MonitorClient(ip=ip, bandwidth_value=bandwidth_value, port=monitor_port)
         monitor_cli.start() 
-        monitor_cli.join()
-        print(f"[edge] 测量到的带宽: {bandwidth_value.value:.2f} MB/s")
+        monitor_cli.join(timeout=3.0)  # 最多等 3 秒
+        if monitor_cli.is_alive():
+            print("[edge][warn] 带宽监测超时，使用默认带宽")
+            measured_bandwidth = 20.0
+        else:
+            measured_bandwidth = bandwidth_value.value
+
+        print(f"[edge] 测量到的带宽: {measured_bandwidth:.2f} MB/s")
     
     print("[edge] 正在加载模型（用于前半段/完整推理）...")
     model, tokenizer, config = load_gfslt_model_and_tokenizer(
@@ -552,6 +565,44 @@ def edge_run(
     padded_video, video_length, attention_mask = preprocess_video_for_model(
         video_tensor, length, max_length=max_length, input_size=input_size
     )
+    
+    # 3) 自动选择最佳划分点（如果启用）
+    if auto_partition:
+        if measured_bandwidth is None or measured_bandwidth <= 0:
+           measured_bandwidth=20
+        print(f"[edge] 正在根据带宽 ({measured_bandwidth:.2f} MB/s) 和视频参数自动选择最佳划分点...")
+        # 使用预处理后的 video_length 作为 T，input_size 作为 H 和 W
+        T = video_length
+        H = input_size
+        W = input_size
+        
+        # 确定设备类型
+        # 边缘端使用 device 参数指定的设备（通常是 CPU）
+        # 云端使用 cloud_device 参数指定的设备（通常是 CUDA）
+        cpu_device = device  # 边缘端设备
+        gpu_device = cloud_device  # 云端设备
+        
+        best_partition_idx, best_latency, details = find_best_partition_point(
+            T=T,
+            H=H,
+            W=W,
+            bandwidth_MBps=measured_bandwidth,
+            cpu_device=cpu_device,
+            gpu_device=gpu_device,
+        )
+        
+        partition = best_partition_idx
+        print(f"[edge] 自动选择的最佳划分点: partition={partition}")
+        print(f"[edge] 预测总延迟: {best_latency*1000:.2f} ms")
+        # print(f"[edge] 划分详情:")
+        # for d in details:
+        #     print(f"  partition={d['partition_idx']}: "
+        #             f"CPU={d['cpu_latency']*1000:.2f}ms, "
+        #             f"传输={d['transmission_latency']*1000:.2f}ms, "
+        #             f"GPU={d['gpu_latency']*1000:.2f}ms, "
+        #             f"总计={d['total_latency']*1000:.2f}ms")
+    else:
+        print(f"[edge] 使用手动指定的划分点: partition={partition}")
 
     # 3) 构造 src_input（与 inference.py 中 translate_video 一致）
     src_input = {
@@ -570,7 +621,7 @@ def edge_run(
         src_input["new_src_length_batch"] = src_input["new_src_length_batch"].cuda()
 
     backbone = model.backbone
-
+    total_start_time = time.perf_counter()
     # ===== partition == 5: 完全本地推理，不走端云 =====
     if partition == 5:
         print("[edge] partition=5，本地执行完整 GFSLT-VLP 推理，不上传到云端。")
@@ -703,7 +754,10 @@ def edge_run(
     print("端云协同翻译结果:")
     print(translated_text)
     print("=" * 50 + "\n")
-
+    total_latency = time.perf_counter() - total_start_time
+    print(
+            f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms"
+        )
     return translated_text
 
 
@@ -786,7 +840,8 @@ def parse_args():
     edge.add_argument("--enable-bandwidth-monitor", action="store_true", default=True, help="启用带宽监测")
     edge.add_argument("--disable-bandwidth-monitor", dest="enable_bandwidth_monitor", action="store_false", help="禁用带宽监测")
     edge.add_argument("--monitor-port", type=int, default=9922, help="带宽监测服务端口")
-    edge.add_argument("--auto-partition", action="store_true", default=False, help="根据带宽自动选择 partition（暂未实现）")
+    edge.add_argument("--auto-partition", action="store_true", default=True, help="根据带宽自动选择最佳 partition（启用时会忽略 --partition 参数）")
+    edge.add_argument("--cloud-device", type=str, default="cuda", choices=["cpu", "cuda"], help="云端设备类型（用于自动划分计算）")
 
     return parser.parse_args()
 
@@ -822,6 +877,7 @@ if __name__ == "__main__":
             enable_bandwidth_monitor=args.enable_bandwidth_monitor,
             monitor_port=args.monitor_port,
             auto_partition=args.auto_partition,
+            cloud_device=args.cloud_device,
         )
 
 

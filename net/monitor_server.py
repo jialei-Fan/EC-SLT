@@ -4,7 +4,8 @@ from multiprocessing import Process
 import torch
 import pickle
 from apscheduler.schedulers.blocking import BlockingScheduler
-
+import multiprocessing
+import time
 # ensure project root on sys.path for package imports
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
@@ -87,6 +88,35 @@ class MonitorServer(Process):
         # self.schedular()
         self.start_server()
 
+class BandwidthMonitorProcess(multiprocessing.Process):
+    def __init__(self, ip, port, bandwidth_value, interval=3):
+        super().__init__()
+        self.ip = ip
+        self.port = port
+        self.bandwidth_value = bandwidth_value
+        self.interval = interval
+        self._stop_event = multiprocessing.Event()
+
+    def run(self):
+        while not self._stop_event.is_set():
+            try:
+                conn = net_utils.get_socket_client(self.ip, self.port)
+                bw = get_bandwidth(conn)
+                net_utils.send_short_data(conn, "break", show=False)
+                bw = net_utils.get_short_data(conn)
+                net_utils.close_conn(conn)
+
+                if bw > 0:
+                    self.bandwidth_value.value = bw
+                    print(f"[bandwidth] updated: {bw:.2f} MB/s")
+
+            except Exception as e:
+                print(f"[bandwidth][warn] {e}")
+
+            time.sleep(self.interval)
+
+    def stop(self):
+        self._stop_event.set()
 
 
 if __name__ == '__main__':
