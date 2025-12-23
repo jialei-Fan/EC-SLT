@@ -63,8 +63,7 @@ class MonitorClient(Process):
 
 
     def run(self) -> None:
-        # self.schedular()
-        self.start_client()
+        self.schedular()
 
 
 if __name__ == '__main__':

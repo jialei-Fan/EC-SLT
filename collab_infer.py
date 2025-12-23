@@ -41,7 +41,7 @@ from definition import *
 import utils as utils
 
 # 导入带宽监测模块
-from net.monitor_server import MonitorServer, BandwidthMonitorProcess
+from net.monitor_server import MonitorServer
 from net.monitor_client import MonitorClient
 
 # 导入自动划分模块
@@ -489,6 +489,240 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
 # ========================== 边缘端流程：视觉编码 + 发送特征 ==========================
 
 
+def edge_init(config_path, checkpoint_path, device="cuda"):
+    """
+    初始化并返回模型、tokenizer、config（仅做一次）。
+    """
+    print("[edge] 正在加载模型（用于前半段/完整推理）...")
+    model, tokenizer, config = load_gfslt_model_and_tokenizer(
+        config_path, checkpoint_path, device=device
+    )
+    return model, tokenizer, config
+
+
+def edge_infer_once(
+    model,
+    tokenizer,
+    config,
+    ip,
+    port,
+    input_path,
+    input_type,
+    device="cuda",
+    max_length=300,
+    input_size=224,
+    resize=256,
+    max_new_tokens=150,
+    num_beams=4,
+    partition=3,
+    enable_bandwidth_monitor=True,
+    monitor_port=9922,
+    auto_partition=False,
+    cloud_device="cuda",
+    bandwidth_value=None,
+):
+    """
+    在已初始化模型的前提下执行一次完整的端侧推理并（若需要）将中间结果发送到云端。
+    该函数可被反复调用而不重复加载模型或启动带宽监测进程。
+    """
+    # 动态读取带宽测量值（由外部的 MonitorClient 更新）
+    measured_bandwidth = (
+        bandwidth_value.value if bandwidth_value is not None and getattr(bandwidth_value, "value", 0) > 0 else 20.0
+    )
+
+    # 1) 加载视频
+    print(f"[edge] 正在加载视频: {input_path}")
+    if input_type == "images":
+        video_tensor, length = load_video_from_images(
+            input_path, max_length=max_length, input_size=input_size, resize=resize
+        )
+    else:
+        video_tensor, length = load_video_from_file(
+            input_path, max_length=max_length, input_size=input_size, resize=resize
+        )
+    print(f"[edge] 视频加载完成，共 {length} 帧")
+
+    # 2) 预处理（padding + mask）
+    print("[edge] 正在预处理视频...")
+    padded_video, video_length, attention_mask = preprocess_video_for_model(
+        video_tensor, length, max_length=max_length, input_size=input_size
+    )
+
+    # 3) 自动选择最佳划分点（如果启用）
+    if auto_partition:
+        if measured_bandwidth is None or measured_bandwidth <= 0:
+            measured_bandwidth = 20
+        print(f"[edge] 正在根据带宽 ({measured_bandwidth:.2f} MB/s) 和视频参数自动选择最佳划分点...")
+        T = video_length
+        H = input_size
+        W = input_size
+        cpu_device = device
+        gpu_device = cloud_device
+        best_partition_idx, best_latency, details = find_best_partition_point(
+            T=T,
+            H=H,
+            W=W,
+            bandwidth_MBps=measured_bandwidth,
+            cpu_device=cpu_device,
+            gpu_device=gpu_device,
+        )
+        partition = best_partition_idx
+        print(f"[edge] 自动选择的最佳划分点: partition={partition}")
+        print(f"[edge] 预测总延迟: {best_latency*1000:.2f} ms")
+    else:
+        print(f"[edge] 使用手动指定的划分点: partition={partition}")
+
+    # 3) 构造 src_input（与 inference.py 中 translate_video 一致）
+    src_input = {
+        "input_ids": padded_video,  # [T, 3, H, W]
+        "attention_mask": attention_mask.unsqueeze(0),  # [1, L]
+        "src_length_batch": torch.tensor([video_length]),
+        "new_src_length_batch": torch.tensor([attention_mask.shape[0]]),
+    }
+
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA 不可用，但模型需要在 CUDA 上运行。")
+        src_input["input_ids"] = src_input["input_ids"].cuda()
+        src_input["attention_mask"] = src_input["attention_mask"].cuda()
+        src_input["src_length_batch"] = src_input["src_length_batch"].cuda()
+        src_input["new_src_length_batch"] = src_input["new_src_length_batch"].cuda()
+
+    backbone = model.backbone
+    total_start_time = time.perf_counter()
+
+    # ===== partition == 5: 完全本地推理，不走端云 =====
+    if partition == 5:
+        print("[edge] partition=5，本地执行完整 GFSLT-VLP 推理，不上传到云端。")
+        with torch.no_grad():
+            output_ids = model.mbart.generate(
+                **{
+                    "inputs_embeds": model.share_forward(src_input)[0],
+                    "attention_mask": src_input["attention_mask"],
+                    "max_new_tokens": max_new_tokens,
+                    "num_beams": num_beams,
+                    "decoder_start_token_id": tokenizer.lang_code_to_id["de_DE"],
+                }
+            )
+        translated_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
+        print("\n" + "=" * 50)
+        print("本地推理结果:")
+        print(translated_text)
+        print("=" * 50 + "\n")
+        return translated_text
+
+    # ===== 其余情况：根据 partition 决定上传哪一阶段的中间结果 =====
+    with torch.no_grad():
+        if partition == 0:
+            payload = {
+                "stage": 0,
+                "video": padded_video.cpu(),
+                "video_length": video_length,
+                "attention_mask": attention_mask.cpu(),
+                "max_new_tokens": max_new_tokens,
+                "num_beams": num_beams,
+            }
+            approx_bytes = padded_video.numpy().nbytes
+            print(
+                f"[edge][stage-0] 上传 Video Frames，shape={tuple(padded_video.shape)}, "
+                f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
+            )
+
+        elif partition == 1:
+            feat_resnet = backbone.conv_2d(
+                src_input["input_ids"], src_input["src_length_batch"]
+            )
+            payload = {
+                "stage": 1,
+                "feat_resnet": feat_resnet.detach().cpu(),
+                "attention_mask": src_input["attention_mask"].detach().cpu(),
+                "max_new_tokens": max_new_tokens,
+                "num_beams": num_beams,
+            }
+            approx_bytes = feat_resnet.detach().cpu().numpy().nbytes
+            print(
+                f"[edge][stage-1] 上传 ResNet 输出，shape={tuple(feat_resnet.shape)}, "
+                f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
+            )
+
+        elif partition == 2:
+            feat_resnet = backbone.conv_2d(
+                src_input["input_ids"], src_input["src_length_batch"]
+            )
+            feat_temporal = backbone.conv_1d(feat_resnet)
+            payload = {
+                "stage": 2,
+                "feat_temporal": feat_temporal.detach().cpu(),
+                "attention_mask": src_input["attention_mask"].detach().cpu(),
+                "max_new_tokens": max_new_tokens,
+                "num_beams": num_beams,
+            }
+            approx_bytes = feat_temporal.detach().cpu().numpy().nbytes
+            print(
+                f"[edge][stage-2] 上传 TemporalConv 输出，shape={tuple(feat_temporal.shape)}, "
+                f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
+            )
+
+        elif partition == 3:
+            inputs_embeds, attn_mask_model = model.share_forward(src_input)
+            payload = {
+                "stage": 3,
+                "sign_emb": inputs_embeds.detach().cpu(),
+                "attention_mask": attn_mask_model.detach().cpu(),
+                "max_new_tokens": max_new_tokens,
+                "num_beams": num_beams,
+            }
+            approx_bytes = inputs_embeds.detach().cpu().numpy().nbytes
+            print(
+                f"[edge][stage-3] 上传 Sign Embedding，shape={tuple(inputs_embeds.shape)}, "
+                f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
+            )
+
+        elif partition == 4:
+            inputs_embeds, attn_mask_model = model.share_forward(src_input)
+            encoder_outputs = model.mbart.model.encoder(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attn_mask_model.cuda(),
+                return_dict=True,
+            )
+            encoder_hidden = encoder_outputs.last_hidden_state
+            payload = {
+                "stage": 4,
+                "encoder_hidden": encoder_hidden.detach().cpu(),
+                "attention_mask": attn_mask_model.detach().cpu(),
+                "max_new_tokens": max_new_tokens,
+                "num_beams": num_beams,
+            }
+            approx_bytes = encoder_hidden.detach().cpu().numpy().nbytes
+            print(
+                f"[edge][stage-4] 上传 Encoder 输出，shape={tuple(encoder_hidden.shape)}, "
+                f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
+            )
+
+        else:
+            raise ValueError(f"无效的 partition 参数: {partition}")
+
+    # 5) 发送到云端
+    print(f"[edge] connecting to cloud {ip}:{port} ...")
+    conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    conn.connect((ip, port))
+    try:
+        send_short_data(conn, "collab_v1", msg="handshake")
+        send_data(conn, payload, msg="feature_payload", show=False)
+        result = get_short_data(conn)
+    finally:
+        conn.close()
+
+    translated_text = result.get("translated_text", "")
+    print("\n" + "=" * 50)
+    print("端云协同翻译结果:")
+    print(translated_text)
+    print("=" * 50 + "\n")
+    total_latency = time.perf_counter() - total_start_time
+    print(f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms")
+    return translated_text
+
+
 def edge_run(
     ip,
     port,
@@ -507,6 +741,7 @@ def edge_run(
     monitor_port=9922,
     auto_partition=False,
     cloud_device="cuda",
+    bandwidth_value=None,
 ):
     """
     边缘端：根据 partition 参数决定执行到哪一阶段，然后把中间结果上传到云端。
@@ -528,21 +763,16 @@ def edge_run(
     # 启动带宽监测客户端（如果启用）
     bandwidth_value = None
     monitor_cli = None
-    measured_bandwidth = None
+    measured_bandwidth = 20.0  # 默认带宽
     if enable_bandwidth_monitor:
         print(f"[edge] 启动带宽监测客户端 (连接 {ip}:{monitor_port})...")
         bandwidth_value = multiprocessing.Value('d', 0.0)
         monitor_cli = MonitorClient(ip=ip, bandwidth_value=bandwidth_value, port=monitor_port)
-        monitor_cli.start() 
-        monitor_cli.join(timeout=3.0)  # 最多等 3 秒
-        if monitor_cli.is_alive():
-            print("[edge][warn] 带宽监测超时，使用默认带宽")
-            measured_bandwidth = 20.0
-        else:
-            measured_bandwidth = bandwidth_value.value
+        monitor_cli.start()  # 启动后台定时测量
+        # 不 join，让它持续运行
+        measured_bandwidth = bandwidth_value.value if bandwidth_value.value > 0 else 20.0
+        bandwidth_value.value if bandwidth_value is not None and bandwidth_value.value > 0 else 20.0
 
-        print(f"[edge] 测量到的带宽: {measured_bandwidth:.2f} MB/s")
-    
     print("[edge] 正在加载模型（用于前半段/完整推理）...")
     model, tokenizer, config = load_gfslt_model_and_tokenizer(
         config_path, checkpoint_path, device=device
@@ -758,6 +988,10 @@ def edge_run(
     print(
             f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms"
         )
+    # 终止带宽监测进程
+    if monitor_cli is not None:
+        monitor_cli.terminate()
+        monitor_cli.join()
     return translated_text
 
 
@@ -795,8 +1029,9 @@ def parse_args():
     edge.add_argument(
         "--input",
         type=str,
-        required=True,
-        help="输入视频路径（图片目录或视频文件）",
+        required=False,
+        default=None,
+        help="输入视频路径（图片目录或视频文件）。如果省略，程序启动后进入交互式模式。",
     )
     edge.add_argument(
         "--input-type",
@@ -860,24 +1095,83 @@ if __name__ == "__main__":
             monitor_port=args.monitor_port,
         )
     elif args.role == "edge":
-        edge_run(
-            args.ip,
-            args.port,
-            args.input,
-            args.input_type,
-            args.config,
-            args.checkpoint,
-            device=args.device,
-            max_length=args.max_length,
-            input_size=args.input_size,
-            resize=args.resize,
-            max_new_tokens=args.max_new_tokens,
-            num_beams=args.num_beams,
-            partition=args.partition,
-            enable_bandwidth_monitor=args.enable_bandwidth_monitor,
-            monitor_port=args.monitor_port,
-            auto_partition=args.auto_partition,
-            cloud_device=args.cloud_device,
-        )
+        bandwidth_value = multiprocessing.Value('d', 0)
+
+        monitor_proc = None
+        if args.enable_bandwidth_monitor:
+            print("[edge] 启动带宽监测进程 (连接 {args.ip}:{args.monitor_port})...")
+            monitor_proc = MonitorClient(
+                ip=args.ip,
+                port=args.monitor_port,
+                bandwidth_value=bandwidth_value,
+                interval=5
+            )
+            monitor_proc.daemon = True  # 设置为守护进程
+            monitor_proc.start()
+
+        try:
+            # 1) 先初始化模型（只做一次）
+            model, tokenizer, config = edge_init(args.config, args.checkpoint, device=args.device)
+
+            print("[edge] 交互式推理已就绪。输入视频路径或图片目录，输入 'quit' 退出。")
+            while True:
+                try:
+                    # 如果用户通过 --input 提供路径，则用一次后清空以便之后进入交互模式
+                    input_path = args.input
+                    if not input_path:
+                        input_path = input("请输入视频文件路径或图片目录（quit 退出）: ").strip()
+                        if input_path.lower() in ("quit", "q", "exit"):
+                            print("[edge] 退出交互式推理。")
+                            break
+
+                    # 检查路径是否存在
+                    from pathlib import Path
+                    p = Path(input_path)
+                    if not p.exists():
+                        print("[edge] 路径不存在，请重试。")
+                        args.input = None
+                        continue
+
+                    # 自动识别 input_type（目录 -> images，否则视为 video）
+                    input_type = "images" if p.is_dir() else "video"
+
+                    # 调用一次推理（edge_infer_once 不会重复加载模型或启动监控进程）
+                    edge_infer_once(
+                        model,
+                        tokenizer,
+                        config,
+                        args.ip,
+                        args.port,
+                        input_path,
+                        input_type,
+                        device=args.device,
+                        max_length=args.max_length,
+                        input_size=args.input_size,
+                        resize=args.resize,
+                        max_new_tokens=args.max_new_tokens,
+                        num_beams=args.num_beams,
+                        partition=args.partition,
+                        enable_bandwidth_monitor=args.enable_bandwidth_monitor,
+                        monitor_port=args.monitor_port,
+                        auto_partition=args.auto_partition,
+                        cloud_device=args.cloud_device,
+                        bandwidth_value=bandwidth_value,
+                    )
+
+                    # 仅若最开始通过 --input 提供了路径，使用一次后清空以便进入交互提示
+                    args.input = None
+
+                except KeyboardInterrupt:
+                    print("[edge] 收到中断，退出交互式推理。")
+                    break
+                except Exception as e:
+                    print(f"[edge] 单次推理出错: {e}")
+                    # 根据需要选择继续循环还是退出；这里退出以便排查
+                    break
+        finally:
+            if monitor_proc is not None:
+                monitor_proc.terminate()  # 强制终止守护进程
+                monitor_proc.join(timeout=1)  # 最多等待1秒
+
 
 

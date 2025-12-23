@@ -3,6 +3,7 @@ import sys
 from multiprocessing import Process
 import torch
 import pickle
+import socket
 from apscheduler.schedulers.blocking import BlockingScheduler
 import multiprocessing
 import time
@@ -85,8 +86,20 @@ class MonitorServer(Process):
 
 
     def run(self) -> None:
-        # self.schedular()
-        self.start_server()
+        socket_server = net_utils.get_socket_server(self.ip, self.port)
+        socket_server.settimeout(1.0)  # 1秒超时，避免无限阻塞
+        while True:
+            try:
+                conn, client = socket_server.accept()
+                bandwidth = get_bandwidth(conn)
+                net_utils.get_short_data(conn)  # 接收 break
+                net_utils.send_short_data(conn, bandwidth, "bandwidth", show=False)
+                net_utils.close_conn(conn)
+            except socket.timeout:
+                continue  # 继续循环
+            except Exception as e:
+                print(f"[monitor_server] error: {e}")
+                break
 
 class BandwidthMonitorProcess(multiprocessing.Process):
     def __init__(self, ip, port, bandwidth_value, interval=3):

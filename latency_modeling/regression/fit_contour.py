@@ -30,8 +30,8 @@ def fit_contour(csv_path, fig_path, json_path, title, degree=2):
     mae = mean_absolute_error(y, y_pred)
 
     # ===== 生成“模型图”（预测平面）=====
-    t = np.linspace(df["T"].min(), df["T"].max(), 60)
-    hw = np.linspace(df["HW"].min(), df["HW"].max(), 60)
+    t = np.linspace(df["T"].min(), df["T"].max(), 80)
+    hw = np.linspace(df["HW"].min(), df["HW"].max(), 100)
     Tm, HWm = np.meshgrid(t, hw)
 
     Z = model.predict(np.c_[Tm.ravel(), HWm.ravel()])
@@ -48,34 +48,34 @@ def fit_contour(csv_path, fig_path, json_path, title, degree=2):
     plt.savefig(fig_path)
     plt.close()
 
-    # ===== 自动生成“方程字符串” =====
-    poly = model.named_steps["poly"]
-    lr = model.named_steps["lr"]
-    feature_names = poly.get_feature_names_out(["T", "HW"])
+    # # ===== 自动生成“方程字符串” =====
+    # poly = model.named_steps["poly"]
+    # lr = model.named_steps["lr"]
+    # feature_names = poly.get_feature_names_out(["T", "HW"])
 
-    equation_terms = []
-    for coef, name in zip(lr.coef_, feature_names):
-        if abs(coef) > 1e-8:
-            equation_terms.append(f"{coef:.3e}·{name}")
+    # equation_terms = []
+    # for coef, name in zip(lr.coef_, feature_names):
+    #     if abs(coef) > 1e-8:
+    #         equation_terms.append(f"{coef:.3e}·{name}")
 
-    equation = "latency = " + f"{lr.intercept_:.3e} + " + " + ".join(equation_terms)
+    # equation = "latency = " + f"{lr.intercept_:.3e} + " + " + ".join(equation_terms)
 
-    # ===== 保存结果 =====
-    result = {
-        "model": "Polynomial Regression",
-        "degree": degree,
-        "equation": equation,
-        "metrics": {
-            "r2": float(r2),
-            "mse": float(mse),
-            "mae": float(mae)
-        }
-    }
+    # # ===== 保存结果 =====
+    # result = {
+    #     "model": "Polynomial Regression",
+    #     "degree": degree,
+    #     "equation": equation,
+    #     "metrics": {
+    #         "r2": float(r2),
+    #         "mse": float(mse),
+    #         "mae": float(mae)
+    #     }
+    # }
 
-    with open(json_path, "w") as f:
-        json.dump(result, f, indent=2)
+    # with open(json_path, "w") as f:
+    #     json.dump(result, f, indent=2)
 
-    print(equation)
+    # print(equation)
 
 
 
@@ -83,7 +83,7 @@ def fit_contour(csv_path, fig_path, json_path, title, degree=2):
 from pathlib import Path
 def main():
     # ===== 直接写死路径 =====
-    save_root = Path("latency_modeling/results/cpu")
+    save_root = Path("latency_modeling/results/cuda")
 
     raw_dir = save_root / "raw"
     fig_dir = save_root / "figures"
@@ -94,11 +94,11 @@ def main():
     reg_dir.mkdir(parents=True, exist_ok=True)
 
     stage_name = "resnet"
-    device = "cpu"
+    device = "cuda"
 
     csv_path = raw_dir / f"{stage_name}.csv"
     fig_path = fig_dir / f"{stage_name}.png"
-    json_path = reg_dir / f"{stage_name}_regression.json"
+    json_path = reg_dir / f"{stage_name}_regression1.json"
 
     title = f"{stage_name} Latency Regression ({device.upper()})"
     degree = 2
