@@ -35,7 +35,7 @@ def find_best_partition_point(
     shapes = output_shapes(T, H, W)
 
     results = []
-
+ 
     for i in range(len(STAGES) + 1):
         # -----------------------
         # 1. CPU latency
@@ -102,7 +102,7 @@ def find_best_partition_point(
 
 
 # best_idx, best_lat, details = find_best_partition_point(
-#     T=32,
+#     T=200,
 #     H=224,
 #     W=224,
 #     bandwidth_MBps=20.0,   # 模拟 20 MB/s
@@ -113,3 +113,4 @@ def find_best_partition_point(
 
 # for d in details:
 #     print(d)
+
