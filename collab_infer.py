@@ -28,6 +28,9 @@ import time
 from pathlib import Path
 import multiprocessing
 import time
+import tempfile
+import os
+import av
 
 import torch
 import yaml
@@ -395,11 +398,35 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
             with torch.no_grad():
                 # ===== stage 0: 从 Video Frames 开始（云端跑完整模型） =====
                 if stage == 0:
-                    video = payload["video"]  # [T, 3, H, W]
-                    video_length = payload["video_length"]
-                    if device == "cuda":
-                        video = video.cuda()
-                    src_length_batch = torch.tensor([video_length], device=video.device)
+                    if "video_bytes" in payload:
+                        # 解码 H.264 视频
+                        video_bytes = payload["video_bytes"]
+                        video_length = payload["video_length"]
+                        with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as tmp_file:
+                            tmp_file.write(video_bytes)
+                            tmp_path = tmp_file.name
+                        container = av.open(tmp_path)
+                        frames = []
+                        for frame in container.decode(video=0):
+                            frames.append(frame.to_ndarray(format="rgb24"))
+                        container.close()
+                        os.unlink(tmp_path)
+                        # 转换为 torch.Tensor [T, 3, H, W]，归一化
+                        video = torch.stack([torch.from_numpy(frame).permute(2, 0, 1).float() / 255 for frame in frames])
+                        # 应用 ImageNet 归一化
+                        mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+                        std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+                        video = (video - mean) / std
+                        if device == "cuda":
+                            video = video.cuda()
+                        src_length_batch = torch.tensor([video_length], device=video.device)
+                    else:
+                        # 直接使用上传的张量
+                        video = payload["video"]
+                        video_length = payload["video_length"]
+                        if device == "cuda":
+                            video = video.cuda()
+                        src_length_batch = torch.tensor([video_length], device=video.device)
 
                     feat_resnet = backbone.conv_2d(video, src_length_batch)
                     feat_temporal = backbone.conv_1d(feat_resnet)
@@ -520,6 +547,8 @@ def edge_infer_once(
     auto_partition=False,
     cloud_device="cuda",
     bandwidth_value=None,
+    enable_compression=False,
+    compression_qp=36,
 ):
     """
     在已初始化模型的前提下执行一次完整的端侧推理并（若需要）将中间结果发送到云端。
@@ -619,19 +648,63 @@ def edge_infer_once(
     # ===== 其余情况：根据 partition 决定上传哪一阶段的中间结果 =====
     with torch.no_grad():
         if partition == 0:
-            payload = {
-                "stage": 0,
-                "video": padded_video.cpu(),
-                "video_length": video_length,
-                "attention_mask": attention_mask.cpu(),
-                "max_new_tokens": max_new_tokens,
-                "num_beams": num_beams,
-            }
-            approx_bytes = padded_video.numpy().nbytes
-            print(
-                f"[edge][stage-0] 上传 Video Frames，shape={tuple(padded_video.shape)}, "
-                f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
-            )
+            if enable_compression:
+                # 使用 PyAV 压缩视频帧为 H.264
+                with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as tmp_file:
+                    video_path = tmp_file.name
+                container = av.open(video_path, mode="w")
+                stream = container.add_stream("h264", rate=30)
+                stream.options = {
+                    "qp": str(compression_qp),
+                    "preset": "veryslow",
+                    "bf": "2",
+                    "g": "30",
+                }
+                # 反归一化帧
+                mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+                std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+                for i in range(padded_video.shape[0]):
+                    frame_tensor = padded_video[i]  # [3, H, W]
+                    frame_tensor = frame_tensor * std + mean
+                    frame_tensor = torch.clamp(frame_tensor, 0, 1)
+                    frame = (frame_tensor * 255).byte().permute(1, 2, 0).numpy()  # [H, W, 3] uint8 RGB
+                    av_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
+                    for packet in stream.encode(av_frame):
+                        container.mux(packet)
+                for packet in stream.encode():
+                    container.mux(packet)
+                container.close()
+                with open(video_path, 'rb') as f:
+                    video_bytes = f.read()
+                os.unlink(video_path)
+                payload = {
+                    "stage": 0,
+                    "video_bytes": video_bytes,
+                    "video_length": video_length,
+                    "attention_mask": attention_mask.cpu(),
+                    "max_new_tokens": max_new_tokens,
+                    "num_beams": num_beams,
+                }
+                approx_bytes = len(video_bytes)
+                print(
+                    f"[edge][stage-0] 上传 H.264 压缩视频 (QP={compression_qp})，原始 shape={tuple(padded_video.shape)}, "
+                    f"压缩后 size≈{approx_bytes / 1024 / 1024:.3f} MB"
+                )
+            else:
+                # 不压缩，直接上传张量
+                payload = {
+                    "stage": 0,
+                    "video": padded_video.cpu(),
+                    "video_length": video_length,
+                    "attention_mask": attention_mask.cpu(),
+                    "max_new_tokens": max_new_tokens,
+                    "num_beams": num_beams,
+                }
+                approx_bytes = padded_video.numpy().nbytes
+                print(
+                    f"[edge][stage-0] 上传原始视频帧，shape={tuple(padded_video.shape)}, "
+                    f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
+                )
 
         elif partition == 1:
             feat_resnet = backbone.conv_2d(
@@ -728,281 +801,6 @@ def edge_infer_once(
     return translated_text
 
 
-# def edge_run(
-#     ip,
-#     port,
-#     input_path,
-#     input_type,
-#     config_path,
-#     checkpoint_path,
-#     device="cuda",
-#     max_length=300,
-#     input_size=224,
-#     resize=256,
-#     max_new_tokens=150,
-#     num_beams=4,
-#     partition=3,
-#     enable_bandwidth_monitor=True,
-#     monitor_port=9922,
-#     auto_partition=False,
-#     cloud_device="cuda",
-#     bandwidth_value=None,
-# ):
-#     """
-#     边缘端：根据 partition 参数决定执行到哪一阶段，然后把中间结果上传到云端。
-
-#     划分阶段（partition）：
-#         0: 端只执行视频加载+预处理（Video Frames），云执行 ResNet 之后所有部分
-#         1: 端执行到 ResNet-18，云执行其后所有部分
-#         2: 端执行到 Temporal Conv，云执行其后所有部分
-#         3: 端执行到 Sign Embedding Projection，云执行 Encoder + Decoder（默认，与之前实现等价）
-#         4: 端执行到 MBART Encoder，云只执行 Decoder
-#         5: 端执行完整模型，直接本地生成文本（不走端云协同，仅用于对照或测试）
-    
-#     Args:
-#         enable_bandwidth_monitor: 是否启用带宽监测
-#         monitor_port: 带宽监测服务端口
-#         auto_partition: 是否根据带宽自动选择 partition（如果启用，会忽略 partition 参数）
-#         cloud_device: 云端设备类型（用于自动划分计算）
-#     """
-#     # 启动带宽监测客户端（如果启用）
-#     bandwidth_value = None
-#     monitor_cli = None
-#     measured_bandwidth = 20.0  # 默认带宽
-#     if enable_bandwidth_monitor:
-#         print(f"[edge] 启动带宽监测客户端 (连接 {ip}:{monitor_port})...")
-#         bandwidth_value = multiprocessing.Value('d', 0.0)
-#         monitor_cli = MonitorClient(ip=ip, bandwidth_value=bandwidth_value, port=monitor_port)
-#         monitor_cli.start()  # 启动后台定时测量
-#         # 不 join，让它持续运行
-#         measured_bandwidth = bandwidth_value.value if bandwidth_value.value > 0 else 20.0
-#         bandwidth_value.value if bandwidth_value is not None and bandwidth_value.value > 0 else 20.0
-
-#     print("[edge] 正在加载模型（用于前半段/完整推理）...")
-#     model, tokenizer, config = load_gfslt_model_and_tokenizer(
-#         config_path, checkpoint_path, device=device
-#     )
-
-#     # 1) 加载视频
-#     print(f"[edge] 正在加载视频: {input_path}")
-#     if input_type == "images":
-#         video_tensor, length = load_video_from_images(
-#             input_path, max_length=max_length, input_size=input_size, resize=resize
-#         )
-#     else:
-#         video_tensor, length = load_video_from_file(
-#             input_path, max_length=max_length, input_size=input_size, resize=resize
-#         )
-#     print(f"[edge] 视频加载完成，共 {length} 帧")
-
-#     # 2) 预处理（padding + mask）
-#     print("[edge] 正在预处理视频...")
-#     padded_video, video_length, attention_mask = preprocess_video_for_model(
-#         video_tensor, length, max_length=max_length, input_size=input_size
-#     )
-    
-#     # 3) 自动选择最佳划分点（如果启用）
-#     if auto_partition:
-#         if measured_bandwidth is None or measured_bandwidth <= 0:
-#            measured_bandwidth=20
-#         print(f"[edge] 正在根据带宽 ({measured_bandwidth:.2f} MB/s) 和视频参数自动选择最佳划分点...")
-#         # 使用预处理后的 video_length 作为 T，input_size 作为 H 和 W
-#         T = video_length
-#         H = input_size
-#         W = input_size
-        
-#         # 确定设备类型
-#         # 边缘端使用 device 参数指定的设备（通常是 CPU）
-#         # 云端使用 cloud_device 参数指定的设备（通常是 CUDA）
-#         cpu_device = device  # 边缘端设备
-#         gpu_device = cloud_device  # 云端设备
-        
-#         best_partition_idx, best_latency, details = find_best_partition_point(
-#             T=T,
-#             H=H,
-#             W=W,
-#             bandwidth_MBps=measured_bandwidth,
-#             cpu_device=cpu_device,
-#             gpu_device=gpu_device,
-#         )
-        
-#         partition = best_partition_idx
-#         print(f"[edge] 自动选择的最佳划分点: partition={partition}")
-#         print(f"[edge] 预测总延迟: {best_latency*1000:.2f} ms")
-#         # print(f"[edge] 划分详情:")
-#         # for d in details:
-#         #     print(f"  partition={d['partition_idx']}: "
-#         #             f"CPU={d['cpu_latency']*1000:.2f}ms, "
-#         #             f"传输={d['transmission_latency']*1000:.2f}ms, "
-#         #             f"GPU={d['gpu_latency']*1000:.2f}ms, "
-#         #             f"总计={d['total_latency']*1000:.2f}ms")
-#     else:
-#         print(f"[edge] 使用手动指定的划分点: partition={partition}")
-
-#     # 3) 构造 src_input（与 inference.py 中 translate_video 一致）
-#     src_input = {
-#         "input_ids": padded_video,  # [T, 3, H, W]
-#         "attention_mask": attention_mask.unsqueeze(0),  # [1, L]
-#         "src_length_batch": torch.tensor([video_length]),
-#         "new_src_length_batch": torch.tensor([attention_mask.shape[0]]),
-#     }
-
-#     if device == "cuda":
-#         if not torch.cuda.is_available():
-#             raise RuntimeError("CUDA 不可用，但模型需要在 CUDA 上运行。")
-#         src_input["input_ids"] = src_input["input_ids"].cuda()
-#         src_input["attention_mask"] = src_input["attention_mask"].cuda()
-#         src_input["src_length_batch"] = src_input["src_length_batch"].cuda()
-#         src_input["new_src_length_batch"] = src_input["new_src_length_batch"].cuda()
-
-#     backbone = model.backbone
-#     total_start_time = time.perf_counter()
-#     # ===== partition == 5: 完全本地推理，不走端云 =====
-#     if partition == 5:
-#         print("[edge] partition=5，本地执行完整 GFSLT-VLP 推理，不上传到云端。")
-#         with torch.no_grad():
-#             output_ids = model.mbart.generate(
-#                 **{
-#                     "inputs_embeds": model.share_forward(src_input)[0],
-#                     "attention_mask": src_input["attention_mask"],
-#                     "max_new_tokens": max_new_tokens,
-#                     "num_beams": num_beams,
-#                     "decoder_start_token_id": tokenizer.lang_code_to_id["de_DE"],
-#                 }
-#             )
-#         translated_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
-#         print("\n" + "=" * 50)
-#         print("本地推理结果:")
-#         print(translated_text)
-#         print("=" * 50 + "\n")
-#         total_latency = time.perf_counter() - total_start_time
-#         print(
-#             f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms"
-#         )
-#         return translated_text
-
-#     # ===== 其余情况：根据 partition 决定上传哪一阶段的中间结果 =====
-#     with torch.no_grad():
-#         # stage 0: 只上传预处理后的视频帧
-#         if partition == 0:
-#             payload = {
-#                 "stage": 0,
-#                 "video": padded_video.cpu(),
-#                 "video_length": video_length,
-#                 "attention_mask": attention_mask.cpu(),
-#                 "max_new_tokens": max_new_tokens,
-#                 "num_beams": num_beams,
-#             }
-#             approx_bytes = padded_video.numpy().nbytes
-#             print(
-#                 f"[edge][stage-0] 上传 Video Frames，shape={tuple(padded_video.shape)}, "
-#                 f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
-#             )
-
-#         # stage 1: 上传 ResNet-18 输出
-#         elif partition == 1:
-#             feat_resnet = backbone.conv_2d(
-#                 src_input["input_ids"], src_input["src_length_batch"]
-#             )
-#             payload = {
-#                 "stage": 1,
-#                 "feat_resnet": feat_resnet.detach().cpu(),
-#                 "attention_mask": src_input["attention_mask"].detach().cpu(),
-#                 "max_new_tokens": max_new_tokens,
-#                 "num_beams": num_beams,
-#             }
-#             approx_bytes = feat_resnet.detach().cpu().numpy().nbytes
-#             print(
-#                 f"[edge][stage-1] 上传 ResNet 输出，shape={tuple(feat_resnet.shape)}, "
-#                 f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
-#             )
-
-#         # stage 2: 上传 Temporal Conv 输出
-#         elif partition == 2:
-#             feat_resnet = backbone.conv_2d(
-#                 src_input["input_ids"], src_input["src_length_batch"]
-#             )
-#             feat_temporal = backbone.conv_1d(feat_resnet)
-#             payload = {
-#                 "stage": 2,
-#                 "feat_temporal": feat_temporal.detach().cpu(),
-#                 "attention_mask": src_input["attention_mask"].detach().cpu(),
-#                 "max_new_tokens": max_new_tokens,
-#                 "num_beams": num_beams,
-#             }
-#             approx_bytes = feat_temporal.detach().cpu().numpy().nbytes
-#             print(
-#                 f"[edge][stage-2] 上传 TemporalConv 输出，shape={tuple(feat_temporal.shape)}, "
-#                 f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
-#             )
-
-#         # stage 3: 上传 Sign Embedding 输出（等价于之前的 share_forward）
-#         elif partition == 3:
-#             inputs_embeds, attn_mask_model = model.share_forward(src_input)
-#             payload = {
-#                 "stage": 3,
-#                 "sign_emb": inputs_embeds.detach().cpu(),
-#                 "attention_mask": attn_mask_model.detach().cpu(),
-#                 "max_new_tokens": max_new_tokens,
-#                 "num_beams": num_beams,
-#             }
-#             approx_bytes = inputs_embeds.detach().cpu().numpy().nbytes
-#             print(
-#                 f"[edge][stage-3] 上传 Sign Embedding，shape={tuple(inputs_embeds.shape)}, "
-#                 f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
-#             )
-
-#         # stage 4: 上传 MBART Encoder 输出
-#         elif partition == 4:
-#             inputs_embeds, attn_mask_model = model.share_forward(src_input)
-#             encoder_outputs = model.mbart.model.encoder(
-#                 inputs_embeds=inputs_embeds,
-#                 attention_mask=attn_mask_model.cuda(),
-#                 return_dict=True,
-#             )
-#             encoder_hidden = encoder_outputs.last_hidden_state
-#             payload = {
-#                 "stage": 4,
-#                 "encoder_hidden": encoder_hidden.detach().cpu(),
-#                 "attention_mask": attn_mask_model.detach().cpu(),
-#                 "max_new_tokens": max_new_tokens,
-#                 "num_beams": num_beams,
-#             }
-#             approx_bytes = encoder_hidden.detach().cpu().numpy().nbytes
-#             print(
-#                 f"[edge][stage-4] 上传 Encoder 输出，shape={tuple(encoder_hidden.shape)}, "
-#                 f"size≈{approx_bytes / 1024 / 1024:.3f} MB"
-#             )
-
-#         else:
-#             raise ValueError(f"无效的 partition 参数: {partition}")
-
-#     # 5) 发送到云端
-#     print(f"[edge] connecting to cloud {ip}:{port} ...")
-#     conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-#     conn.connect((ip, port))
-#     try:
-#         send_short_data(conn, "collab_v1", msg="handshake")
-#         send_data(conn, payload, msg="feature_payload", show=False)
-#         result = get_short_data(conn)
-#     finally:
-#         conn.close()
-
-#     translated_text = result.get("translated_text", "")
-#     print("\n" + "=" * 50)
-#     print("端云协同翻译结果:")
-#     print(translated_text)
-#     print("=" * 50 + "\n")
-#     total_latency = time.perf_counter() - total_start_time
-#     print(
-#             f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms"
-#         )
-#     # 终止带宽监测进程
-#     if monitor_cli is not None:
-#         monitor_cli.terminate()
-#         monitor_cli.join()
-#     return translated_text
-
 
 # ========================== CLI 入口 ==========================
 
@@ -1088,6 +886,8 @@ def parse_args():
     edge.add_argument("--no-auto-partition", action="store_false", dest="auto_partition", help="关闭自动划分")
 
     edge.add_argument("--cloud-device", type=str, default="cuda", choices=["cpu", "cuda"], help="云端设备类型（用于自动划分计算）")
+    edge.add_argument("--enable-compression", action="store_true", default=False, help="启用 H.264 压缩上传视频帧（仅在 partition=0 时有效）")
+    edge.add_argument("--compression-qp", type=int, default=36, help="H.264 压缩 QP 值 (0-51, 越低质量越好，默认 36)")
 
     return parser.parse_args()
 
@@ -1167,6 +967,8 @@ if __name__ == "__main__":
                         auto_partition=args.auto_partition,
                         cloud_device=args.cloud_device,
                         bandwidth_value=bandwidth_value,
+                        enable_compression=args.enable_compression,
+                        compression_qp=args.compression_qp,
                     )
 
                     # 仅若最开始通过 --input 提供了路径，使用一次后清空以便进入交互提示
