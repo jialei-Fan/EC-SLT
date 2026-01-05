@@ -1,7 +1,7 @@
 import torch
 import time
 
-def measure_latency(forward_fn, device, warmup=1, repeat=2):
+def measure_latency(forward_fn, device, warmup=1, repeat=3):
     if device == "cuda":
         torch.cuda.synchronize()
 

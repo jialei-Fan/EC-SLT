@@ -80,7 +80,6 @@ def main():
     with open(args_cli.config, "r", encoding="utf-8") as f:
         config = yaml.load(f, Loader=yaml.FullLoader)
 
-    # 路径修正（与你 inference 保持一致）
     if "homedata" in config["model"]["tokenizer"]:
         config["model"]["tokenizer"] = "./pretrain_models/MBart_trimmed"
         config["model"]["transformer"] = "./pretrain_models/MBart_trimmed"
@@ -122,18 +121,18 @@ def main():
         "resnet": resnet_stage.build(model),
     }
     stages2 = {
-        # "temporal_conv": temporal_conv_stage.build(model),
+        "temporal_conv": temporal_conv_stage.build(model),
         "sign_embedding": sign_embedding_stage.build(model),
         "mbart_encoder": mbart_encoder_stage.build(model),
         "mbart_decoder": mbart_decoder_stage.build(model),
     }
     # run benchmark
-    for name, fn in stages.items():
-        print(f"\n=== [{args_cli.device.upper()}] Stage: {name} ===")
-        df = sweep_T_HW(fn, T_list, resolution_list, args_cli.device, name, save_root=str(save_root))
-    # for name, fn in stages2.items():
+    # for name, fn in stages.items():
     #     print(f"\n=== [{args_cli.device.upper()}] Stage: {name} ===")
-    #     df = sweep_T_only(fn, T_list2, args_cli.device, name, save_root=str(save_root))
+    #     df = sweep_T_HW(fn, T_list, resolution_list, args_cli.device, name, save_root=str(save_root))
+    for name, fn in stages2.items():
+        print(f"\n=== [{args_cli.device.upper()}] Stage: {name} ===")
+        df = sweep_T_only(fn, T_list2, args_cli.device, name, save_root=str(save_root))
         # CSV 已在 sweep_T_HW 中保存，这里不需要再次保存
 
 

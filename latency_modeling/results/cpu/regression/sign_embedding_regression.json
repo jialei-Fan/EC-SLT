@@ -1,0 +1,10 @@
+{
+  "model": "Polynomial Regression (Temporal)",
+  "degree": 2,
+  "equation": "latency = 1.284e-03 + 8.926e-06\u00b7T + -2.309e-09\u00b7T^2",
+  "metrics": {
+    "r2": 0.42904546411156563,
+    "mse": 4.798484602746802e-06,
+    "mae": 0.0012322770348054417
+  }
+}
