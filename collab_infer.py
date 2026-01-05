@@ -31,6 +31,7 @@ import time
 import tempfile
 import os
 import av
+import io
 
 import torch
 import yaml
@@ -398,19 +399,16 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
             with torch.no_grad():
                 # ===== stage 0: 从 Video Frames 开始（云端跑完整模型） =====
                 if stage == 0:
-                    if "video_bytes" in payload:
-                        # 解码 H.264 视频
-                        video_bytes = payload["video_bytes"]
+                    if "frame_bytes_list" in payload:
+                        # 逐帧解码 JPEG
+                        frame_bytes_list = payload["frame_bytes_list"]
                         video_length = payload["video_length"]
-                        with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as tmp_file:
-                            tmp_file.write(video_bytes)
-                            tmp_path = tmp_file.name
-                        container = av.open(tmp_path)
                         frames = []
-                        for frame in container.decode(video=0):
-                            frames.append(frame.to_ndarray(format="rgb24"))
-                        container.close()
-                        os.unlink(tmp_path)
+                        for bytes_data in frame_bytes_list:
+                            buf = io.BytesIO(bytes_data)
+                            img = Image.open(buf)
+                            frame = np.array(img)  # [H, W, 3] RGB
+                            frames.append(frame)
                         # 转换为 torch.Tensor [T, 3, H, W]，归一化
                         video = torch.stack([torch.from_numpy(frame).permute(2, 0, 1).float() / 255 for frame in frames])
                         # 应用 ImageNet 归一化
@@ -548,7 +546,7 @@ def edge_infer_once(
     cloud_device="cuda",
     bandwidth_value=None,
     enable_compression=False,
-    compression_qp=36,
+    compression_qf=36,
 ):
     """
     在已初始化模型的前提下执行一次完整的端侧推理并（若需要）将中间结果发送到云端。
@@ -649,45 +647,31 @@ def edge_infer_once(
     with torch.no_grad():
         if partition == 0:
             if enable_compression:
-                # 使用 PyAV 压缩视频帧为 H.264
-                with tempfile.NamedTemporaryFile(suffix='.mp4', delete=False) as tmp_file:
-                    video_path = tmp_file.name
-                container = av.open(video_path, mode="w")
-                stream = container.add_stream("h264", rate=30)
-                stream.options = {
-                    "qp": str(compression_qp),
-                    "preset": "veryslow",
-                    "bf": "2",
-                    "g": "30",
-                }
-                # 反归一化帧
+                # 逐帧压缩为 JPEG
+                frame_bytes_list = []
                 mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
                 std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+                quality = compression_qf  # QP 0 -> quality 100, QP 50 -> quality 0 -> 1
                 for i in range(padded_video.shape[0]):
                     frame_tensor = padded_video[i]  # [3, H, W]
                     frame_tensor = frame_tensor * std + mean
                     frame_tensor = torch.clamp(frame_tensor, 0, 1)
                     frame = (frame_tensor * 255).byte().permute(1, 2, 0).numpy()  # [H, W, 3] uint8 RGB
-                    av_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
-                    for packet in stream.encode(av_frame):
-                        container.mux(packet)
-                for packet in stream.encode():
-                    container.mux(packet)
-                container.close()
-                with open(video_path, 'rb') as f:
-                    video_bytes = f.read()
-                os.unlink(video_path)
+                    img = Image.fromarray(frame)
+                    buf = io.BytesIO()
+                    img.save(buf, format='JPEG', quality=quality)
+                    frame_bytes_list.append(buf.getvalue())
                 payload = {
                     "stage": 0,
-                    "video_bytes": video_bytes,
+                    "frame_bytes_list": frame_bytes_list,
                     "video_length": video_length,
                     "attention_mask": attention_mask.cpu(),
                     "max_new_tokens": max_new_tokens,
                     "num_beams": num_beams,
                 }
-                approx_bytes = len(video_bytes)
+                approx_bytes = sum(len(b) for b in frame_bytes_list)
                 print(
-                    f"[edge][stage-0] 上传 H.264 压缩视频 (QP={compression_qp})，原始 shape={tuple(padded_video.shape)}, "
+                    f"[edge][stage-0] 上传 JPEG 压缩帧 quality={quality})，原始 shape={tuple(padded_video.shape)}, "
                     f"压缩后 size≈{approx_bytes / 1024 / 1024:.3f} MB"
                 )
             else:
@@ -886,8 +870,8 @@ def parse_args():
     edge.add_argument("--no-auto-partition", action="store_false", dest="auto_partition", help="关闭自动划分")
 
     edge.add_argument("--cloud-device", type=str, default="cuda", choices=["cpu", "cuda"], help="云端设备类型（用于自动划分计算）")
-    edge.add_argument("--enable-compression", action="store_true", default=False, help="启用 H.264 压缩上传视频帧（仅在 partition=0 时有效）")
-    edge.add_argument("--compression-qp", type=int, default=36, help="H.264 压缩 QP 值 (0-51, 越低质量越好，默认 36)")
+    edge.add_argument("--enable-compression", action="store_true", default=False, help="启用 JPEG 压缩上传视频帧（仅在 partition=0 时有效）")
+    edge.add_argument("--compression-qf", type=int, default=80, help="JPEG 压缩 Qf 值 (1-100, 越低压缩越强，默认 80")
 
     return parser.parse_args()
 
@@ -968,7 +952,7 @@ if __name__ == "__main__":
                         cloud_device=args.cloud_device,
                         bandwidth_value=bandwidth_value,
                         enable_compression=args.enable_compression,
-                        compression_qp=args.compression_qp,
+                        compression_qf=args.compression_qf,
                     )
 
                     # 仅若最开始通过 --input 提供了路径，使用一次后清空以便进入交互提示
