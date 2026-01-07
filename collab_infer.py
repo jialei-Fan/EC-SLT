@@ -396,6 +396,7 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
 
             backbone = model.backbone
 
+            decode_start = time.perf_counter()
             with torch.no_grad():
                 # ===== stage 0: 从 Video Frames 开始（云端跑完整模型） =====
                 if stage == 0:
@@ -426,6 +427,14 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
                             video = video.cuda()
                         src_length_batch = torch.tensor([video_length], device=video.device)
 
+                    decode_end = time.perf_counter()
+                    if "frame_bytes_list" in payload:
+                        decode_time = (decode_end - decode_start) * 1000
+                        print(f"[cloud] 解压耗时: {decode_time:.2f} ms")
+                    else:
+                        decode_start = decode_end  # no decode
+
+                    cloud_compute_start = time.perf_counter()
                     feat_resnet = backbone.conv_2d(video, src_length_batch)
                     feat_temporal = backbone.conv_1d(feat_resnet)
                     sign_emb = model.sign_emb(feat_temporal)
@@ -436,6 +445,9 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
                         attention_mask=attention_mask,
                         return_dict=True,
                     )
+                    cloud_compute_end = time.perf_counter()
+                    cloud_compute_time = (cloud_compute_end - cloud_compute_start) * 1000
+                    print(f"[cloud] 云侧运行耗时: {cloud_compute_time:.2f} ms")
 
                 # ===== stage 1: 从 ResNet-18 输出开始 =====
                 elif stage == 1:
@@ -489,6 +501,7 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
                     raise ValueError(f"无效的 stage 参数: {stage}")
 
                 # 统一在云端完成 Decoder + 生成文本
+                generate_start = time.perf_counter()
                 output_ids = model.mbart.generate(
                     encoder_outputs=encoder_outputs,
                     attention_mask=attention_mask,
@@ -496,6 +509,9 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
                     num_beams=num_beams,
                     decoder_start_token_id=tokenizer.lang_code_to_id["de_DE"],
                 )
+                generate_end = time.perf_counter()
+                generate_time = (generate_end - generate_start) * 1000
+                print(f"[cloud] 生成文本耗时: {generate_time:.2f} ms")
 
             translated_text = tokenizer.decode(output_ids[0], skip_special_tokens=True)
 
@@ -557,6 +573,7 @@ def edge_infer_once(
     )
 
     # 1) 加载视频
+    load_start = time.perf_counter()
     print(f"[edge] 正在加载视频: {input_path}")
     if input_type == "images":
         video_tensor, length = load_video_from_images(
@@ -566,7 +583,8 @@ def edge_infer_once(
         video_tensor, length = load_video_from_file(
             input_path, max_length=max_length, input_size=input_size, resize=resize
         )
-    print(f"[edge] 视频加载完成，共 {length} 帧")
+    load_end = time.perf_counter()
+    print(f"[edge] 视频加载完成，共 {length} 帧，耗时: {(load_end - load_start)*1000:.2f} ms")
 
     # 2) 预处理（padding + mask）
     preprocess_start_time = time.perf_counter()
@@ -596,6 +614,15 @@ def edge_infer_once(
         partition = best_partition_idx
         print(f"[edge] 自动选择的最佳划分点: partition={partition}")
         print(f"[edge] 预测总延迟: {best_latency*1000:.2f} ms")
+                # 获取最佳配置的qf，如果有则启用压缩
+        best = min(details, key=lambda x: x["total_latency"])
+        if best["qf"] is not None:
+            enable_compression = True
+            compression_qf = best["qf"]
+            print(f"[edge] 自动选择启用压缩，qf={compression_qf}")
+        else:
+            enable_compression = False
+            print("[edge] 自动选择不启用压缩")
     else:
         print(f"[edge] 使用手动指定的划分点: partition={partition}")
 
@@ -644,10 +671,12 @@ def edge_infer_once(
         return translated_text
 
     # ===== 其余情况：根据 partition 决定上传哪一阶段的中间结果 =====
+    edge_compute_start = time.perf_counter()
     with torch.no_grad():
         if partition == 0:
-            if enable_compression:
-                # 逐帧压缩为 JPEG
+            if enable_compression and compression_qf < 100 :
+                # 逐帧压缩为 JPEGco
+                compress_start = time.perf_counter()
                 frame_bytes_list = []
                 mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
                 std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
@@ -661,6 +690,9 @@ def edge_infer_once(
                     buf = io.BytesIO()
                     img.save(buf, format='JPEG', quality=quality)
                     frame_bytes_list.append(buf.getvalue())
+                compress_end = time.perf_counter()
+                compress_time = (compress_end - compress_start) * 1000
+                print(f"[edge] 压缩耗时: {compress_time:.2f} ms")
                 payload = {
                     "stage": 0,
                     "frame_bytes_list": frame_bytes_list,
@@ -764,6 +796,12 @@ def edge_infer_once(
         else:
             raise ValueError(f"无效的 partition 参数: {partition}")
 
+    edge_compute_end = time.perf_counter()
+    edge_compute_time = (edge_compute_end - edge_compute_start) * 1000
+    if enable_compression and partition == 0 and compression_qf < 100:
+        edge_compute_time -= compress_time
+    print(f"[edge] 端侧运行耗时: {edge_compute_time:.2f} ms")
+
     # 5) 发送到云端
     print(f"[edge] connecting to cloud {ip}:{port} ...")
     conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -774,6 +812,9 @@ def edge_infer_once(
         result = get_short_data(conn)
     finally:
         conn.close()
+
+    transfer_ms = result.get("transfer_ms", 0)
+    print(f"[edge] 传输耗时: {transfer_ms:.2f} ms")
 
     translated_text = result.get("translated_text", "")
     print("\n" + "=" * 50)

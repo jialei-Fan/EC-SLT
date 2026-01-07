@@ -1,4 +1,4 @@
-# *torch
+# *torch 
 from pickletools import optimize
 # from sched import scheduler
 import torch
@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Iterable, Optional
 import math, sys
 from loguru import logger
+import io
+from PIL import Image
 
 from hpman.m import _
 import hpargparse
@@ -42,12 +44,11 @@ import hpargparse
 # *metric
 from metrics import wer_list
 from sacrebleu.metrics import BLEU, CHRF, TER
-# try:
-#     from nlgeval import compute_metrics
-# except:
-#     print('Please install nlgeval package.')
 
-# 不再使用 nlgeval（避免 METEOR / Java 依赖）
+from nlgeval import compute_metrics
+
+
+# # 不再使用 nlgeval（避免 METEOR / Java 依赖）
 compute_metrics = None
 
 # *timm
@@ -160,6 +161,7 @@ def get_args_parser():
     
     # * visualization
     parser.add_argument('--visualize', action='store_true')
+    parser.add_argument('--compression_qf', type=int, default=10, help='JPEG compression quality for evaluation, 0-100, 0 means no compression')
 
     return parser
 
@@ -417,6 +419,58 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
         tgt_refs = []
  
         for step, (src_input, tgt_input) in enumerate(metric_logger.log_every(dev_dataloader, 10, header)):
+            if args.compression_qf < 100:
+                mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+                std  = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+
+                quality = args.compression_qf
+
+                # 🚨 必须先把 split 的长度拉到 CPU，但 input_ids 保持 GPU
+                lengths = src_input['src_length_batch'].cpu().tolist()
+                videos = torch.split(src_input['input_ids'], lengths, dim=0)
+
+                compressed_videos = []
+
+                for padded_video in videos:
+                    padded_video = padded_video.detach().cpu()  # 🔑 明确：CPU 处理 JPEG
+
+                    frame_bytes_list = []
+
+                    # ---------- JPEG 编码 ----------
+                    for i in range(padded_video.shape[0]):
+                        frame_tensor = padded_video[i]          # CPU
+                        frame_tensor = frame_tensor * std + mean
+                        frame_tensor = torch.clamp(frame_tensor, 0, 1)
+
+                        frame = (frame_tensor * 255).byte().permute(1, 2, 0).numpy()
+                        img = Image.fromarray(frame)
+
+                        buf = io.BytesIO()
+                        img.save(buf, format='JPEG', quality=quality)
+                        frame_bytes_list.append(buf.getvalue())
+
+                    # ---------- JPEG 解码 ----------
+                    compressed_frames = []
+                    for buf in frame_bytes_list:
+                        img = Image.open(io.BytesIO(buf))
+                        frame = np.array(img)  # CPU numpy
+
+                        frame_tensor = (
+                            torch.from_numpy(frame)
+                            .float()
+                            .permute(2, 0, 1)
+                            / 255.0
+                        )
+
+                        frame_tensor = (frame_tensor - mean) / std
+                        compressed_frames.append(frame_tensor)
+
+                    compressed_video = torch.stack(compressed_frames, dim=0)
+                    compressed_videos.append(compressed_video)
+
+                # 🚨 最关键一步：统一送回 GPU
+                src_input['input_ids'] = torch.cat(compressed_videos, dim=0).to(device)
+
 
             out_logits = model(src_input, tgt_input)
             total_loss = 0.0
@@ -463,17 +517,18 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
     print('* BELU-4 {top1.global_avg:.3f} loss {losses.global_avg:.3f}'
           .format(top1=metric_logger.belu4, losses=metric_logger.loss))
     
-    # if utils.is_main_process() and utils.get_world_size() == 1 and args.eval:
-    #     with open(args.output_dir+'/tmp_pres.txt','w') as f:
-    #         for i in range(len(tgt_pres)):
-    #             f.write(tgt_pres[i]+'\n')
-    #     with open(args.output_dir+'/tmp_refs.txt','w') as f:
-    #         for i in range(len(tgt_refs)):
-    #             f.write(tgt_refs[i]+'\n')
-    #     print('\n'+'*'*80)
-    #     metrics_dict = compute_metrics(hypothesis=args.output_dir+'/tmp_pres.txt',
-    #                        references=[args.output_dir+'/tmp_refs.txt'],no_skipthoughts=True,no_glove=True)
-    #     print('*'*80)
+    if utils.is_main_process() and utils.get_world_size() == 1 and args.eval:
+        with open(args.output_dir+'/tmp_pres.txt','w') as f:
+            for i in range(len(tgt_pres)):
+                f.write(tgt_pres[i]+'\n')
+        with open(args.output_dir+'/tmp_refs.txt','w') as f:
+            for i in range(len(tgt_refs)):
+                f.write(tgt_refs[i]+'\n')
+        print('\n'+'*'*80)
+        
+        # metrics_dict = compute_metrics(hypothesis=args.output_dir+'/tmp_pres.txt',
+        #                        references=[args.output_dir+'/tmp_refs.txt'],no_skipthoughts=True,no_glove=True,metrics_to_omit=["METEOR"])
+        print('*'*80)
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 
 if __name__ == '__main__':

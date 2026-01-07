@@ -310,7 +310,7 @@ class gloss_free_model(nn.Module):
             self.embed_scale = 1.0
         
     def share_forward(self, src_input):
-        #frames_feature = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
+        # frames_feature = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
         # 不在此处强制 .cuda()，直接使用 src_input 中已经在正确设备上的张量
         frames_feature = self.backbone(src_input['input_ids'], src_input['src_length_batch'])
         attention_mask = src_input['attention_mask']
