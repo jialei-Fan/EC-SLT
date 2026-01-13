@@ -161,7 +161,7 @@ def get_args_parser():
     
     # * visualization
     parser.add_argument('--visualize', action='store_true')
-    parser.add_argument('--compression_qf', type=int, default=10, help='JPEG compression quality for evaluation, 0-100, 0 means no compression')
+    # parser.add_argument('--compression_qf', type=int, default=100, help='JPEG compression quality for evaluation, 0-100, 0 means no compression')
 
     return parser
 
@@ -296,10 +296,21 @@ def main(args, config):
     if args.eval:
         if not args.resume:
             logger.warning('Please specify the trained model: --resume /path/to/best_checkpoint.pth')
-        test_stats = evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX, SPECIAL_SYMBOLS, PAD_IDX, device)
-        print(f"BELU-4 of the network on the {len(dev_dataloader)} dev videos: {test_stats['belu4']:.2f} ")
-        test_stats = evaluate(args, test_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX, SPECIAL_SYMBOLS, PAD_IDX, device)
-        print(f"BELU-4 of the network on the {len(test_dataloader)} test videos: {test_stats['belu4']:.2f}")
+        compression_results = {}
+        for qf in range(10, 91, 10):
+            print(f"Evaluating with JPEG quality {qf}")
+            args.compression_qf = qf
+            dev_stats = evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX, SPECIAL_SYMBOLS, PAD_IDX, device)
+            print(f"BELU-4 of the network on the {len(dev_dataloader)} dev videos with quality {qf}: {dev_stats['belu4']:.2f}")
+            test_stats = evaluate(args, test_dataloader, model, model_without_ddp, tokenizer, criterion, config, UNK_IDX, SPECIAL_SYMBOLS, PAD_IDX, device)
+            print(f"BELU-4 of the network on the {len(test_dataloader)} test videos with quality {qf}: {test_stats['belu4']:.2f}")
+            compression_results[qf] = {'dev': dev_stats, 'test': test_stats}
+        
+        # Save results to JSON
+        import json
+        with open('compression_results.json', 'w') as f:
+            json.dump(compression_results, f, indent=4)
+        print("Compression evaluation results saved to compression_results.json")
         return
 
     print(f"Start training for {args.epochs} epochs")
@@ -512,10 +523,40 @@ def evaluate(args, dev_dataloader, model, model_without_ddp, tokenizer, criterio
 
     metric_logger.meters['belu4'].update(bleu_s)
 
+    chrf = CHRF(word_order=2)  # chrF++
+    chrf_s = chrf.corpus_score(tgt_pres, [tgt_refs]).score
+    metric_logger.meters['chrf'].update(chrf_s)
+
+# ---------------- TER ----------------
+    ter = TER()
+    ter_s = ter.corpus_score(tgt_pres, [tgt_refs]).score
+    metric_logger.meters['ter'].update(ter_s)
+    wer_s = wer_list(tgt_pres, tgt_refs)
+    if isinstance(wer_s, dict):
+        wer_value = wer_s["wer"]
+    else:
+        wer_value = wer_s
+
+    metric_logger.meters['wer'].update(wer_value)
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
-    print('* BELU-4 {top1.global_avg:.3f} loss {losses.global_avg:.3f}'
-          .format(top1=metric_logger.belu4, losses=metric_logger.loss))
+    # ---------------- WER ----------------
+
+    # print('* BELU-4 {top1.global_avg:.3f} loss {losses.global_avg:.3f}'
+    #       .format(top1=metric_logger.belu4, losses=metric_logger.loss))
+    print(
+    '* BLEU-4 {bleu.global_avg:.3f} '
+    'chrF {chrf.global_avg:.3f} '
+    'TER {ter.global_avg:.3f} '
+    'WER {wer.global_avg:.3f} '
+    'loss {losses.global_avg:.3f}'.format(
+        bleu=metric_logger.belu4,
+        chrf=metric_logger.chrf,
+        ter=metric_logger.ter,
+        wer=metric_logger.wer,
+        losses=metric_logger.loss
+    )
+)
     
     if utils.is_main_process() and utils.get_world_size() == 1 and args.eval:
         with open(args.output_dir+'/tmp_pres.txt','w') as f:

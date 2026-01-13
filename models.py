@@ -310,9 +310,9 @@ class gloss_free_model(nn.Module):
             self.embed_scale = 1.0
         
     def share_forward(self, src_input):
-        # frames_feature = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
+        frames_feature = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
         # 不在此处强制 .cuda()，直接使用 src_input 中已经在正确设备上的张量
-        frames_feature = self.backbone(src_input['input_ids'], src_input['src_length_batch'])
+        # frames_feature = self.backbone(src_input['input_ids'], src_input['src_length_batch'])
         attention_mask = src_input['attention_mask']
 
         inputs_embeds = self.sign_emb(frames_feature)
@@ -324,41 +324,95 @@ class gloss_free_model(nn.Module):
         
         inputs_embeds, attention_mask = self.share_forward(src_input)
 
-        # out = self.mbart(inputs_embeds = inputs_embeds,
-        #             attention_mask = attention_mask.cuda(),
-        #             # decoder_input_ids = tgt_input['input_ids'].cuda(),
-        #             labels = tgt_input['input_ids'].cuda(),
-        #             decoder_attention_mask = tgt_input['attention_mask'].cuda(),
-        #             return_dict = True,
-        #             )
-        device = next(self.parameters()).device
-        attention_mask = attention_mask.to(device)
-        labels = tgt_input['input_ids'].to(device)
-        decoder_attention_mask = tgt_input['attention_mask'].to(device)
+        out = self.mbart(inputs_embeds = inputs_embeds,
+                    attention_mask = attention_mask.cuda(),
+                    # decoder_input_ids = tgt_input['input_ids'].cuda(),
+                    labels = tgt_input['input_ids'].cuda(),
+                    decoder_attention_mask = tgt_input['attention_mask'].cuda(),
+                    return_dict = True,
+                    )
+        # device = next(self.parameters()).device
+        # attention_mask = attention_mask.to(device)
+        # labels = tgt_input['input_ids'].to(device)
+        # decoder_attention_mask = tgt_input['attention_mask'].to(device)
 
-        out = self.mbart(
-            inputs_embeds=inputs_embeds.to(device),
-            attention_mask=attention_mask,
-            labels=labels,
-            decoder_attention_mask=decoder_attention_mask,
-            return_dict=True,
-        )
+        # out = self.mbart(
+        #     inputs_embeds=inputs_embeds.to(device),
+        #     attention_mask=attention_mask,
+        #     labels=labels,
+        #     decoder_attention_mask=decoder_attention_mask,
+        #     return_dict=True,
+        # )
         return out['logits']
     
 
     def generate(self,src_input,max_new_tokens,num_beams,decoder_start_token_id ):
         inputs_embeds, attention_mask = self.share_forward(src_input)
 
-        # out = self.mbart.generate(inputs_embeds = inputs_embeds,
-        #             attention_mask = attention_mask.cuda(),max_new_tokens=max_new_tokens,num_beams = num_beams,
-        #                         decoder_start_token_id=decoder_start_token_id
-        #                     )
-        device = next(self.parameters()).device
-        out = self.mbart.generate(
-            inputs_embeds=inputs_embeds.to(device),
-            attention_mask=attention_mask.to(device),
-            max_new_tokens=max_new_tokens,
-            num_beams=num_beams,
-            decoder_start_token_id=decoder_start_token_id,
-        )
+        out = self.mbart.generate(inputs_embeds = inputs_embeds,
+                    attention_mask = attention_mask.cuda(),max_new_tokens=max_new_tokens,num_beams = num_beams,
+                                decoder_start_token_id=decoder_start_token_id
+                            )
+        # device = next(self.parameters()).device
+        # out = self.mbart.generate(
+        #     inputs_embeds=inputs_embeds.to(device),
+        #     attention_mask=attention_mask.to(device),
+        #     max_new_tokens=max_new_tokens,
+        #     num_beams=num_beams,
+        #     decoder_start_token_id=decoder_start_token_id,
+        # )
         return out
+
+
+    # def share_forward(self, src_input):
+    #     # frames_feature = self.backbone(src_input['input_ids'].cuda(), src_input['src_length_batch'])
+    #     # 不在此处强制 .cuda()，直接使用 src_input 中已经在正确设备上的张量
+    #     frames_feature = self.backbone(src_input['input_ids'], src_input['src_length_batch'])
+    #     attention_mask = src_input['attention_mask']
+
+    #     inputs_embeds = self.sign_emb(frames_feature)
+    #     inputs_embeds = self.embed_scale * inputs_embeds
+
+    #     return inputs_embeds, attention_mask
+    # def forward(self,src_input, tgt_input ):
+        
+    #     inputs_embeds, attention_mask = self.share_forward(src_input)
+
+    #     # out = self.mbart(inputs_embeds = inputs_embeds,
+    #     #             attention_mask = attention_mask.cuda(),
+    #     #             # decoder_input_ids = tgt_input['input_ids'].cuda(),
+    #     #             labels = tgt_input['input_ids'].cuda(),
+    #     #             decoder_attention_mask = tgt_input['attention_mask'].cuda(),
+    #     #             return_dict = True,
+    #     #             )
+    #     device = next(self.parameters()).device
+    #     attention_mask = attention_mask.to(device)
+    #     labels = tgt_input['input_ids'].to(device)
+    #     decoder_attention_mask = tgt_input['attention_mask'].to(device)
+
+    #     out = self.mbart(
+    #         inputs_embeds=inputs_embeds.to(device),
+    #         attention_mask=attention_mask,
+    #         labels=labels,
+    #         decoder_attention_mask=decoder_attention_mask,
+    #         return_dict=True,
+    #     )
+    #     return out['logits']
+    
+
+    # def generate(self,src_input,max_new_tokens,num_beams,decoder_start_token_id ):
+    #     inputs_embeds, attention_mask = self.share_forward(src_input)
+
+    #     # out = self.mbart.generate(inputs_embeds = inputs_embeds,
+    #     #             attention_mask = attention_mask.cuda(),max_new_tokens=max_new_tokens,num_beams = num_beams,
+    #     #                         decoder_start_token_id=decoder_start_token_id
+    #     #                     )
+    #     device = next(self.parameters()).device
+    #     out = self.mbart.generate(
+    #         inputs_embeds=inputs_embeds.to(device),
+    #         attention_mask=attention_mask.to(device),
+    #         max_new_tokens=max_new_tokens,
+    #         num_beams=num_beams,
+    #         decoder_start_token_id=decoder_start_token_id,
+    #     )
+    #     return out

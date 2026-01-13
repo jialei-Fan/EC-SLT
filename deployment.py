@@ -68,7 +68,10 @@ def calculate_value(parsed_terms, H, W, T, qf):
             term_val *= values[var] ** exp
         total += term_val
     return total
-
+def utility(x):
+    latency = x["total_latency"]
+    bleu = qf2bleu4.get(x["qf"], qf2bleu4[100])
+    return latency * qf2bleu4[100] / bleu
 
 qf2bleu4 = {
     100: 20.82,
@@ -187,7 +190,7 @@ def find_best_partition_point(
             })
     
     # 选择最优
-    best = min(results, key=lambda x: x["total_latency"])
+    best = min(results, key=lambda x: utility(x))
     
     return best["partition_idx"], best["total_latency"], results
 
