@@ -85,18 +85,6 @@ def parse_equation(equation_str):
     return coefficients
 
 
-qf2bleu4 = {
-    100: 20.82,
-     90: 20.71,
-     80: 20.75,
-     70: 20.40,
-     60: 20.36,
-     50: 20.81,
-     40: 21.08,
-     30: 20.59,
-     20: 20.02,
-     10: 20.49,
-}
 
 
 def predict_latency(device, stage, T, H=None, W=None):
