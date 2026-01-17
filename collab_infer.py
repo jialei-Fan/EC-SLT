@@ -190,54 +190,114 @@ def load_video_from_images(image_dir, max_length=300, input_size=224, resize=256
     return imgs, len(image_paths)
 
 
+# def load_video_from_file(video_path, max_length=300, input_size=224, resize=256):
+#     """
+#     从视频文件加载帧，返回 [T, 3, H, W] 和长度。
+#     """
+#     cap = cv2.VideoCapture(video_path)
+#     if not cap.isOpened():
+#         raise ValueError(f"无法打开视频文件: {video_path}")
+
+#     frames = []
+#     while True:
+#         ret, frame = cap.read()
+#         if not ret:
+#             break
+#         frames.append(frame)
+#     cap.release()
+
+#     if len(frames) == 0:
+#         raise ValueError("视频文件中没有帧")
+
+#     if len(frames) > max_length:
+#         indices = np.linspace(0, len(frames) - 1, max_length, dtype=int)
+#         frames = [frames[i] for i in indices]
+
+#     data_transform = transforms.Compose(
+#         [
+#             transforms.ToTensor(),
+#             transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+#         ]
+#     )
+
+#     crop_rect, resize_size = utils.data_augmentation(
+#         resize=(resize, resize), crop_size=input_size, is_train=False
+#     )
+
+#     imgs = torch.zeros(len(frames), 3, input_size, input_size)
+#     batch_image = []
+#     for frame in frames:
+#         img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+#         img = Image.fromarray(img)
+#         batch_image.append(img)
+
+#     for i, img in enumerate(batch_image):
+#         img = img.resize(resize_size)
+#         img = data_transform(img).unsqueeze(0)
+#         imgs[i, :, :, :] = img[:, :, crop_rect[1] : crop_rect[3], crop_rect[0] : crop_rect[2]]
+
+#     return imgs, len(frames)
 def load_video_from_file(video_path, max_length=300, input_size=224, resize=256):
-    """
-    从视频文件加载帧，返回 [T, 3, H, W] 和长度。
-    """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ValueError(f"无法打开视频文件: {video_path}")
 
-    frames = []
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total_frames <= 0:
+        raise ValueError("无法获取视频帧数")
+
+    # 均匀采样索引
+    if total_frames > max_length:
+        indices = np.linspace(0, total_frames - 1, max_length, dtype=int)
+        index_set = set(indices.tolist())
+    else:
+        index_set = None
+
+    crop_rect, resize_size = utils.data_augmentation(
+        resize=(resize, resize),
+        crop_size=input_size,
+        is_train=False,
+    )
+
+    frames_tensor = []
+
+    i = 0
     while True:
         ret, frame = cap.read()
         if not ret:
             break
-        frames.append(frame)
+
+        if index_set is not None and i not in index_set:
+            i += 1
+            continue
+
+        # BGR -> RGB
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # resize
+        frame = cv2.resize(frame, resize_size, interpolation=cv2.INTER_LINEAR)
+
+        # crop
+        x1, y1, x2, y2 = crop_rect
+        frame = frame[y1:y2, x1:x2]
+
+        # numpy -> torch
+        tensor = torch.from_numpy(frame).permute(2, 0, 1).float() / 255.0
+
+        # normalize
+        tensor = (tensor - torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)) / \
+                 torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+
+        frames_tensor.append(tensor)
+        i += 1
+
     cap.release()
 
-    if len(frames) == 0:
-        raise ValueError("视频文件中没有帧")
+    if len(frames_tensor) == 0:
+        raise ValueError("视频中没有有效帧")
 
-    if len(frames) > max_length:
-        indices = np.linspace(0, len(frames) - 1, max_length, dtype=int)
-        frames = [frames[i] for i in indices]
-
-    data_transform = transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ]
-    )
-
-    crop_rect, resize_size = utils.data_augmentation(
-        resize=(resize, resize), crop_size=input_size, is_train=False
-    )
-
-    imgs = torch.zeros(len(frames), 3, input_size, input_size)
-    batch_image = []
-    for frame in frames:
-        img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        img = Image.fromarray(img)
-        batch_image.append(img)
-
-    for i, img in enumerate(batch_image):
-        img = img.resize(resize_size)
-        img = data_transform(img).unsqueeze(0)
-        imgs[i, :, :, :] = img[:, :, crop_rect[1] : crop_rect[3], crop_rect[0] : crop_rect[2]]
-
-    return imgs, len(frames)
-
+    imgs = torch.stack(frames_tensor, dim=0)
+    return imgs, imgs.shape[0]
 
 def preprocess_video_for_model(imgs, length, max_length=300, input_size=224):
     """
@@ -647,7 +707,7 @@ def edge_infer_once(
     print(f"[edge] 预处理完成，耗时: {(preprocess_end_time - preprocess_start_time)*1000:.2f} ms")
 
     total_start_time = time.perf_counter()
-
+    approx_bytes=0
     # ===== partition == 5: 完全本地推理，不走端云 =====
     if partition == 5:
         print("[edge] partition=5，本地执行完整 GFSLT-VLP 推理，不上传到云端。")
@@ -668,7 +728,13 @@ def edge_infer_once(
         print("=" * 50 + "\n")
         total_latency = time.perf_counter() - total_start_time
         print(f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms")
-        return translated_text
+        transfer_ms = 0
+        return {
+            "translated_text": translated_text,
+            "total_latency_ms": total_latency * 1000,
+            "approx_bytes": int(approx_bytes),
+            "transfer_ms": transfer_ms,
+        }
 
     # ===== 其余情况：根据 partition 决定上传哪一阶段的中间结果 =====
     edge_compute_start = time.perf_counter()
@@ -823,8 +889,12 @@ def edge_infer_once(
     print("=" * 50 + "\n")
     total_latency = time.perf_counter() - total_start_time
     print(f"[edge][TOTAL] 端到端总运行时间: {total_latency*1000:.2f} ms")
-    return translated_text
-
+    return {
+        "translated_text": translated_text,
+        "total_latency_ms": total_latency * 1000,
+        "approx_bytes": int(approx_bytes),
+        "transfer_ms": transfer_ms,
+    }
 
 
 # ========================== CLI 入口 ==========================

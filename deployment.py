@@ -71,7 +71,7 @@ def calculate_value(parsed_terms, H, W, T, qf):
 def utility(x):
     latency = x["total_latency"]
     bleu = qf2bleu4.get(x["qf"], qf2bleu4[100])
-    return latency * qf2bleu4[100] / bleu
+    return latency * (qf2bleu4[100] / bleu)**5
 
 qf2bleu4 = {
     100: 20.82,
@@ -196,20 +196,20 @@ def find_best_partition_point(
 
 
 
-# best_idx, best_lat, details = find_best_partition_point(
-#     T=200,
-#     H=224,
-#     W=224,
-#     bandwidth_MBps=10.0,   # 模拟 20 MB/s
-# )
+best_idx, best_lat, details = find_best_partition_point(
+    T=200,
+    H=252,
+    W=252,
+    bandwidth_MBps=1.0,   # 模拟 20 MB/s
+)
 
-# print(f"Best partition point: {best_idx}")
-# print(f"Best total latency: {best_lat:.6f} s")
+print(f"Best partition point: {best_idx}")
+print(f"Best total latency: {best_lat:.6f} s")
 
-# best = min(details, key=lambda x: x["total_latency"])
-# if best["qf"] is not None:
-#     print(f"Best qf: {best['qf']}")
+best = min(details, key=lambda x: utility(x))
+if best["qf"] is not None:
+    print(f"Best qf: {best['qf']}")
 
-# for d in details:
-#     print(d)
+for d in details:
+    print(d)
 
