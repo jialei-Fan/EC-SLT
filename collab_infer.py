@@ -11,12 +11,12 @@ GFSLT-VLP 端云协同推理脚本
       
 
   # 启动边缘端推理（图片目录）
-  python collab_infer.py edge --ip 10.58.0.20 --port 9002 \\
+  python collab_infer.py edge --ip 10.58.102.18 --port 9002 \\
       --input /path/to/frames_dir --input-type images \\
       --config ./configs/config_gloss_free.yaml --checkpoint /path/to/model.pth
 
   # 启动边缘端推理（视频文件）
-  python collab_infer.py edge --ip 10.58.0.20 --port 9002 --input test_video.mp4 --input-type video --config configs/config_gloss_free.yaml --checkpoint out/Gloss-Free/best_checkpoint.pth
+  python collab_infer.py edge --ip 10.58.102.18 --port 9002 --input test_video.mp4 --input-type video --config configs/config_gloss_free.yaml --checkpoint out/Gloss-Free/best_checkpoint.pth
              
 """
 from net import net_utils
@@ -926,7 +926,7 @@ def parse_args():
     cloud.add_argument("--monitor-port", type=int, default=9922, help="带宽监测服务端口")
 
     edge = sub.add_parser("edge", help="启动边缘端推理")
-    edge.add_argument("--ip", type=str, default="10.58.0.20")
+    edge.add_argument("--ip", type=str, default="10.58.102.18")
     edge.add_argument("--port", type=int, default=9002)
     edge.add_argument(
         "--input",

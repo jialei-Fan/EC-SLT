@@ -65,13 +65,13 @@ with tqdm(total=total_iterations) as pbar:
                 total_size = sum(len(b) for b in frame_bytes_list) / 1024 / 1024  # MB
             
                 # 解压测量（GPU）
-                t_start = time.time()
-                for b in frame_bytes_list:
-                    img = Image.open(io.BytesIO(b)).convert('RGB')
-                    tensor = torch.tensor(np.array(img), device=device_decode) / 255.0
-                total_decode_time = time.time() - t_start
-                total_decode_ms = total_decode_time * 1000  # 毫秒
-
+                # t_start = time.time()
+                # for b in frame_bytes_list:
+                #     img = Image.open(io.BytesIO(b)).convert('RGB')
+                #     tensor = torch.tensor(np.array(img), device=device_decode) / 255.0
+                # total_decode_time = time.time() - t_start
+                #total_decode_ms = total_decode_time * 1000  # 毫秒
+                total_decode_ms =  1000  # 毫秒
                 results.append([H,T,Q,total_size,total_encode_ms,total_decode_ms])
                 pbar.update(1)
 

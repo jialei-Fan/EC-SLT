@@ -196,20 +196,20 @@ def find_best_partition_point(
 
 
 
-best_idx, best_lat, details = find_best_partition_point(
-    T=200,
-    H=252,
-    W=252,
-    bandwidth_MBps=1.0,   # 模拟 20 MB/s
-)
+# best_idx, best_lat, details = find_best_partition_point(
+#     T=200,
+#     H=252,
+#     W=252,
+#     bandwidth_MBps=1.0,   # 模拟 20 MB/s
+# )
 
-print(f"Best partition point: {best_idx}")
-print(f"Best total latency: {best_lat:.6f} s")
+# print(f"Best partition point: {best_idx}")
+# print(f"Best total latency: {best_lat:.6f} s")
 
-best = min(details, key=lambda x: utility(x))
-if best["qf"] is not None:
-    print(f"Best qf: {best['qf']}")
+# best = min(details, key=lambda x: utility(x))
+# if best["qf"] is not None:
+#     print(f"Best qf: {best['qf']}")
 
-for d in details:
-    print(d)
+# for d in details:
+#     print(d)
 
