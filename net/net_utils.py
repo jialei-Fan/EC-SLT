@@ -264,3 +264,163 @@ def show_speed(data_size,actual_latency,speed_Bpms):
 
     print(f"actual latency for {data_size} bytes : {actual_latency:.3f} ms")  # 实际记录的时延
     print(f"predicted latency for {data_size} bytes : {(data_size / speed_Bpms):.3f} ms")  # 通过iperf带宽预测的时延
+
+
+# ========================== UDP 有损传输工具 ==========================
+
+def send_data_udp(udp_sock, obj, ip, port, msg: str = "payload", chunk_size: int = 60000, show: bool = True):
+    """
+    使用UDP有损传输发送数据（带序列号用于识别丢失的数据包）。
+    
+    协议说明：
+      - 先通过TCP发送元数据（总字节数、分块数等）
+      - 然后通过UDP发送各个数据块，每个块包含：[4B序列号(大端)] + [数据块]
+      - 接收方根据序列号识别丢失的数据包，用全0字节替换
+    
+    Args:
+        udp_sock: UDP socket 对象，需要提前套接字已createated
+        obj: 要发送的python对象（会被pickle序列化）
+        ip: 目标IP地址
+        port: 目标UDP端口
+        msg: 日志消息前缀
+        chunk_size: UDP数据块大小（不包括4B序列号头），默认60KB
+        show: 是否打印日志
+    
+    Returns:
+        None
+    """
+    payload = pickle.dumps(obj)
+    total_size = len(payload)
+    num_chunks = (total_size + chunk_size - 1) // chunk_size  # 向上取整
+    
+    if show:
+        print(f"[send_udp] {msg} ({total_size} bytes), splitting into {num_chunks} chunks (chunk_size={chunk_size})")
+    
+    # 发送每个数据块，添加4字节序列号
+    for seq_num in range(num_chunks):
+        start_idx = seq_num * chunk_size
+        end_idx = min(start_idx + chunk_size, total_size)
+        chunk_data = payload[start_idx:end_idx]
+        
+        # 构造数据包：[4B序列号] + [数据块]
+        packet = struct.pack("!I", seq_num) + chunk_data
+        
+        # 发送UDP数据包
+        udp_sock.sendto(packet, (ip, port))
+    
+    if show:
+        print(f"[send_udp] {msg} sent {num_chunks} UDP packets to {ip}:{port}")
+
+
+def recv_data_udp(udp_sock, timeout: int = 5, chunk_size: int = 60000, show: bool = True):
+    """
+    使用UDP接收数据（处理丢失的数据包）。
+    
+    协议说明：
+      - 接收所有进来的UDP数据包
+      - 每个包的格式：[4B序列号(大端)] + [数据块]
+      - 根据序列号重建原始数据，缺失的数据块用全0字节替换
+    
+    Args:
+        udp_sock: UDP socket 对象
+        timeout: 等待新数据包的超时时间（秒）。单个周期无新数据包时停止接收
+        chunk_size: 预期的UDP数据块大小（不包括4B序列号头），默认60KB
+        show: 是否打印日志
+    
+    Returns:
+        (反序列化后的对象, 接收耗时ms, 丢失数据包数)
+    """
+    udp_sock.settimeout(timeout)
+    received_chunks = {}
+    max_seq_num = -1
+    total_size = 0
+    lost_count = 0
+    
+    start_time = time.perf_counter()
+    
+    while True:
+        try:
+            packet, _ = udp_sock.recvfrom(chunk_size + 4)
+            
+            # 解析序列号和数据
+            if len(packet) < 4:
+                continue
+            
+            seq_num = struct.unpack("!I", packet[:4])[0]
+            chunk_data = packet[4:]
+            
+            received_chunks[seq_num] = chunk_data
+            max_seq_num = max(max_seq_num, seq_num)
+            total_size += len(chunk_data)
+            
+        except socket.timeout:
+            # 超时，停止接收
+            break
+        except Exception as e:
+            print(f"[recv_udp] error: {e}")
+            break
+    
+    end_time = time.perf_counter()
+    cost_ms = (end_time - start_time) * 1000.0
+    
+    if max_seq_num < 0:
+        raise RuntimeError("[recv_udp] 没有接收到任何UDP数据包")
+    
+    # 重建数据，缺失的数据包用全0替换
+    reconstructed_chunks = []
+    for seq_num in range(max_seq_num + 1):
+        if seq_num in received_chunks:
+            reconstructed_chunks.append(received_chunks[seq_num])
+        else:
+            # 获取该数据块的大小（最后一个块可能较小，其他都是chunk_size大小）
+            if seq_num < max_seq_num:
+                lost_chunk_size = chunk_size
+            else:
+                # 最后一个块的大小需要根据总大小推断
+                expected_total = sum(len(c) for c in received_chunks.values())
+                lost_chunk_size = chunk_size - (expected_total % chunk_size) if expected_total % chunk_size != 0 else chunk_size
+            
+            reconstructed_chunks.append(b'\x00' * lost_chunk_size)
+            lost_count += 1
+    
+    payload = b"".join(reconstructed_chunks)
+    obj = pickle.loads(payload)
+    
+    if show:
+        print(f"[recv_udp] 接收到 {len(received_chunks)} 个数据包, 丢失 {lost_count} 个, 总耗时 {cost_ms:.2f} ms")
+    
+    return obj, cost_ms, lost_count
+
+
+def get_udp_socket_client(ip: str, port: int) -> socket.socket:
+    """
+    创建一个UDP客户端socket。
+    
+    Args:
+        ip: 目标服务器IP地址
+        port: 目标服务器端口
+    
+    Returns:
+        UDP socket 对象
+    """
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # UDP通常不需要connect()，但设置上也有好处（可以过滤来自其他地址的数据）
+    udp_sock.connect((ip, port))
+    return udp_sock
+
+
+def get_udp_socket_server(ip: str, port: int) -> socket.socket:
+    """
+    创建一个UDP服务端socket。
+    
+    Args:
+        ip: 绑定的本地IP地址（通常为 0.0.0.0 以接收所有接口）
+        port: 绑定的本地端口
+    
+    Returns:
+        UDP socket 对象
+    """
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    udp_sock.bind((ip, port))
+    return udp_sock

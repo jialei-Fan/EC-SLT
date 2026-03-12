@@ -393,19 +393,22 @@ def load_gfslt_model_and_tokenizer(config_path, checkpoint_path, device="cuda"):
 # ========================== 云端流程：只做 MBART 生成 ==========================
 
 
-def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeout=60.0, enable_bandwidth_monitor=True, monitor_port=9922):
+def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeout=60.0, enable_bandwidth_monitor=True, monitor_port=9922, enable_udp=False, udp_port=9003, udp_timeout=5):
     """
     云端：接收端侧送来的 visual + temporal 编码之后的 embeddings，调用 MBART 生成文本。
     
     Args:
         ip: 服务端 IP 地址
-        port: 服务端端口
+        port: 服务端端口（TCP）
         config_path: 配置文件路径
         checkpoint_path: 模型检查点路径
         device: 设备类型 (cuda/cpu)
         sock_timeout: Socket 超时时间
         enable_bandwidth_monitor: 是否启用带宽监测
         monitor_port: 带宽监测服务端口
+        enable_udp: 是否启用UDP有损传输
+        udp_port: UDP服务端口
+        udp_timeout: UDP接收超时时间（秒），默认5秒
     """
     # 启动带宽监测服务端（如果启用，在后台持续运行）
     monitor_ser = None
@@ -426,6 +429,12 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
     sock.bind((ip, port))
     sock.listen(8)
     print(f"[cloud] listening on {ip}:{port}")
+    
+    # 如果启用UDP，创建UDP接收socket
+    udp_sock = None
+    if enable_udp:
+        udp_sock = net_utils.get_udp_socket_server(ip, udp_port)
+        print(f"[cloud] UDP server listening on {ip}:{udp_port}")
 
     while True:
         conn, client = sock.accept()
@@ -434,14 +443,25 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
         try:
             # handshake
             handshake = get_short_data(conn)
-            if handshake != "collab_v1":
+            if handshake not in ["collab_v1", "collab_v1_udp"]:
                 print("[cloud] invalid handshake, closing.")
                 conn.close()
                 continue
-
-            # 接收特征 payload
-            payload, transfer_ms = get_data(conn)
-            print(f"[cloud] received feature payload, transfer {transfer_ms:.2f} ms")
+            
+            use_udp = (handshake == "collab_v1_udp")
+            
+            # ===== 接收特征 payload =====
+            # 说明：只有端→云的payload传输受enable_udp影响
+            #      云→端的result返回永远使用TCP（可靠传输）
+            if use_udp:
+                if not enable_udp:
+                    print("[cloud] warning: client requested UDP but UDP is not enabled, using fallback mode.")
+                    print("[cloud] client will still receive result via TCP.")
+                payload, transfer_ms, lost_packets = net_utils.recv_data_udp(udp_sock, timeout=udp_timeout)
+                print(f"[cloud] received feature payload via UDP, transfer {transfer_ms:.2f} ms, lost packets: {lost_packets}")
+            else:
+                payload, transfer_ms = get_data(conn)
+                print(f"[cloud] received feature payload via TCP, transfer {transfer_ms:.2f} ms")
 
             stage = payload.get("stage", 3)
             max_new_tokens = payload.get("max_new_tokens", 150)
@@ -579,6 +599,7 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
                 "translated_text": translated_text,
                 "transfer_ms": transfer_ms,
             }
+            # ===== 云→端：返回结果永远使用TCP（可靠传输） =====
             send_short_data(conn, result, msg="result")
             print("[cloud] result sent, closing connection.")
         except Exception as e:
@@ -623,9 +644,12 @@ def edge_infer_once(
     bandwidth_value=None,
     enable_compression=False,
     compression_qf=36,
+    enable_udp=False,
+    udp_port=9003,
 ):
     """
     在已初始化模型的前提下执行一次完整的端侧推理并（若需要）将中间结果发送到云端。
+    支持TCP和UDP两种传输模式。
     """
     # 动态读取带宽测量值（由外部的 MonitorClient 更新）
     measured_bandwidth = (
@@ -868,14 +892,28 @@ def edge_infer_once(
         edge_compute_time -= compress_time
     print(f"[edge] 端侧运行耗时: {edge_compute_time:.2f} ms")
 
-    # 5) 发送到云端
+    # 5) 发送到云端（运作说明：端→云用UDP/TCP，云→端永远TCP）
     print(f"[edge] connecting to cloud {ip}:{port} ...")
     conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     conn.connect((ip, port))
     try:
-        send_short_data(conn, "collab_v1", msg="handshake")
-        send_data(conn, payload, msg="feature_payload", show=False)
-        result = get_short_data(conn)
+        if enable_udp:
+            # ===== 端→云：使用UDP有损传输 =====
+            send_short_data(conn, "collab_v1_udp", msg="handshake")
+            # 创建UDP socket发送数据
+            udp_sock = net_utils.get_udp_socket_client(ip, udp_port)
+            try:
+                net_utils.send_data_udp(udp_sock, payload, ip, udp_port, msg="feature_payload via UDP")
+            finally:
+                udp_sock.close()
+            # 云→端：接收结果（永远TCP）
+            result = get_short_data(conn)
+        else:
+            # ===== 端→云：使用TCP可靠传输 =====
+            send_short_data(conn, "collab_v1", msg="handshake")
+            send_data(conn, payload, msg="feature_payload", show=False)
+            # 云→端：接收结果（永远TCP）
+            result = get_short_data(conn)
     finally:
         conn.close()
 
@@ -924,6 +962,9 @@ def parse_args():
     cloud.add_argument("--enable-bandwidth-monitor", action="store_true", default=True, help="启用带宽监测")
     cloud.add_argument("--disable-bandwidth-monitor", dest="enable_bandwidth_monitor", action="store_false", help="禁用带宽监测")
     cloud.add_argument("--monitor-port", type=int, default=9922, help="带宽监测服务端口")
+    cloud.add_argument("--enable-udp", action="store_true", default=True, help="启用UDP有损传输支持")
+    cloud.add_argument("--udp-port", type=int, default=9003, help="UDP服务端口")
+    cloud.add_argument("--udp-timeout", type=int, default=5, help="UDP接收超时时间(秒)，默认5秒")
 
     edge = sub.add_parser("edge", help="启动边缘端推理")
     edge.add_argument("--ip", type=str, default="10.58.102.18")
@@ -983,6 +1024,9 @@ def parse_args():
     edge.add_argument("--cloud-device", type=str, default="cuda", choices=["cpu", "cuda"], help="云端设备类型（用于自动划分计算）")
     edge.add_argument("--enable-compression", action="store_true", default=False, help="启用 JPEG 压缩上传视频帧（仅在 partition=0 时有效）")
     edge.add_argument("--compression-qf", type=int, default=80, help="JPEG 压缩 Qf 值 (1-100, 越低压缩越强，默认 80")
+    edge.add_argument("--enable-udp", action="store_true", default=True, help="启用UDP有损传输")
+    edge.add_argument("--udp-port", type=int, default=9003, help="UDP远端端口")
+    edge.add_argument("--udp-timeout", type=int, default=5, help="UDP远端超时时间(秒)，默认5秒")
 
     return parser.parse_args()
 
@@ -999,6 +1043,9 @@ if __name__ == "__main__":
             sock_timeout=args.sock_timeout,
             enable_bandwidth_monitor=args.enable_bandwidth_monitor,
             monitor_port=args.monitor_port,
+            enable_udp=args.enable_udp,
+            udp_port=args.udp_port,
+            udp_timeout=args.udp_timeout,
         )
     elif args.role == "edge":
         bandwidth_value = multiprocessing.Value('d', 0)
@@ -1064,6 +1111,8 @@ if __name__ == "__main__":
                         bandwidth_value=bandwidth_value,
                         enable_compression=args.enable_compression,
                         compression_qf=args.compression_qf,
+                        enable_udp=args.enable_udp,
+                        udp_port=args.udp_port,
                     )
 
                     # 仅若最开始通过 --input 提供了路径，使用一次后清空以便进入交互提示
