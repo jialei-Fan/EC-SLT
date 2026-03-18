@@ -58,6 +58,40 @@ import numpy as np
 from PIL import Image
 
 
+def calculate_smart_timeout(approx_bytes, udp_stats,  max_timeout=5):
+    """
+    根据UDP带宽、传输包大小和丢包率计算智能超时时间。
+    基本时间 = 包大小 / 带宽
+    超时因子 = 1 + 丢包率 * 10 (简单调节)
+    超时时间 = 基本时间 * 超时因子，限制在[min_timeout, max_timeout]
+    """
+    # print(f"[DEBUG] calculate_smart_timeout: approx_bytes={approx_bytes}, udp_stats={udp_stats}")
+    if not udp_stats or 'error' in udp_stats:
+        # print(f"[DEBUG] No valid udp_stats, returning default timeout 5.0")
+        return 5.0  # 默认超时
+    
+    bandwidth_mbps = udp_stats.get('receive_bandwidth_mbps', 0)
+    print("读取到的带宽为；"+str(bandwidth_mbps))
+    if bandwidth_mbps <= 0:
+        # print(f"[DEBUG] Invalid bandwidth {bandwidth_mbps}, returning default timeout 5.0")
+        return 5.0
+    
+    # 基本时间（秒）：字节 / (Mbps * 1e6 / 8)
+    base_time = approx_bytes / (bandwidth_mbps * 1e6 / 8)
+    # print(f"[DEBUG] base_time calculated: {base_time:.4f} s")
+    
+    loss_rate = udp_stats.get('loss_rate', 0)
+    # 超时因子：丢包率越大，因子越大
+    factor = 1.2 + loss_rate * 2
+    # print(f"[DEBUG] loss_rate={loss_rate}, factor={factor}")
+    
+    timeout = base_time * factor
+    # 限制范围
+    timeout = min(timeout, max_timeout)
+    # print(f"[DEBUG] final timeout: {timeout:.2f} s")
+    return timeout
+
+
 # ========================== 通用 socket 工具 ==========================
 
 
@@ -443,12 +477,24 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
         try:
             # handshake
             handshake = get_short_data(conn)
-            if handshake not in ["collab_v1", "collab_v1_udp"]:
+            use_udp = False
+            udp_timeout_dynamic = udp_timeout  # 默认
+            if isinstance(handshake, dict):
+                if handshake.get("handshake") == "collab_v1_udp":
+                    use_udp = True
+                    udp_timeout_dynamic = handshake.get("udp_timeout", udp_timeout)
+                else:
+                    print("[cloud] invalid handshake dict, closing.")
+                    conn.close()
+                    continue
+            elif handshake == "collab_v1":
+                use_udp = False
+            elif handshake == "collab_v1_udp":  # 兼容旧版
+                use_udp = True
+            else:
                 print("[cloud] invalid handshake, closing.")
                 conn.close()
                 continue
-            
-            use_udp = (handshake == "collab_v1_udp")
             
             # ===== 接收特征 payload =====
             # 说明：只有端→云的payload传输受enable_udp影响
@@ -457,8 +503,18 @@ def cloud_loop(ip, port, config_path, checkpoint_path, device="cuda", sock_timeo
                 if not enable_udp:
                     print("[cloud] warning: client requested UDP but UDP is not enabled, using fallback mode.")
                     print("[cloud] client will still receive result via TCP.")
-                payload, transfer_ms, lost_packets = net_utils.recv_data_udp(udp_sock, timeout=udp_timeout)
-                print(f"[cloud] received feature payload via UDP, transfer {transfer_ms:.2f} ms, lost packets: {lost_packets}")
+                try:
+                    # print(f"[DEBUG] Starting UDP receive with timeout={udp_timeout_dynamic}")
+                    payload, transfer_ms, lost_packets = net_utils.recv_data_udp(udp_sock, timeout=udp_timeout_dynamic)
+                    print(f"[cloud] received feature payload via UDP, transfer {transfer_ms:.2f} ms, lost packets: {lost_packets}, timeout: {udp_timeout_dynamic:.2f}s")
+                except Exception as e:
+                    # print(f"[DEBUG] UDP receive exception: {e}")
+                    print(f"[cloud] UDP receive failed: {e}, falling back to TCP.")
+                    # 发送错误给端侧
+                    error_result = {"error": "UDP transmission failed"}
+                    send_short_data(conn, error_result, msg="error_result")
+                    conn.close()
+                    continue
             else:
                 payload, transfer_ms = get_data(conn)
                 print(f"[cloud] received feature payload via TCP, transfer {transfer_ms:.2f} ms")
@@ -652,9 +708,19 @@ def edge_infer_once(
     支持TCP和UDP两种传输模式。
     """
     # 动态读取带宽测量值（由外部的 MonitorClient 更新）
-    measured_bandwidth = (
-        bandwidth_value.value if bandwidth_value is not None and getattr(bandwidth_value, "value", 0) > 0 else 20.0
-    )
+    tcp_bandwidth = 0.0
+    udp_stats = None
+    if enable_bandwidth_monitor:
+        print("[edge] 正在测量TCP和UDP带宽...")
+        monitor_cli = MonitorClient(ip=ip, bandwidth_value=bandwidth_value, port=monitor_port, interval=20)
+        tcp_bandwidth, udp_stats = monitor_cli.measure_bandwidths()
+        print(f"[edge] TCP带宽: {tcp_bandwidth:.2f} MB/s")
+        if udp_stats and 'error' not in udp_stats:
+            print(f"[edge] UDP带宽: {udp_stats.get('receive_bandwidth_mbps', 0):.2f} Mbps")
+            print(f"[edge] UDP丢包率: {udp_stats.get('loss_rate', 0)*100:.2f}%")
+            print(f"[edge] UDP网络质量: {udp_stats.get('network_quality', 'unknown')}")
+    
+    measured_bandwidth = tcp_bandwidth if tcp_bandwidth > 0 else 20.0
 
     # 1) 加载视频
     load_start = time.perf_counter()
@@ -892,6 +958,10 @@ def edge_infer_once(
         edge_compute_time -= compress_time
     print(f"[edge] 端侧运行耗时: {edge_compute_time:.2f} ms")
 
+    # 计算智能UDP超时时间
+    smart_timeout = calculate_smart_timeout(approx_bytes, udp_stats)
+    print(f"[edge] 计算智能UDP超时时间: {smart_timeout:.2f} s")
+
     # 5) 发送到云端（运作说明：端→云用UDP/TCP，云→端永远TCP）
     print(f"[edge] connecting to cloud {ip}:{port} ...")
     conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -899,11 +969,14 @@ def edge_infer_once(
     try:
         if enable_udp:
             # ===== 端→云：使用UDP有损传输 =====
-            send_short_data(conn, "collab_v1_udp", msg="handshake")
+            # print(f"[DEBUG] Sending UDP handshake with smart_timeout={smart_timeout}")
+            send_short_data(conn, {"handshake": "collab_v1_udp", "udp_timeout": smart_timeout}, msg="handshake")
             # 创建UDP socket发送数据
             udp_sock = net_utils.get_udp_socket_client(ip, udp_port)
             try:
+                # print(f"[DEBUG] Starting UDP data send, approx_bytes={approx_bytes}")
                 net_utils.send_data_udp(udp_sock, payload, ip, udp_port, msg="feature_payload via UDP")
+                # print(f"[DEBUG] UDP data send completed")
             finally:
                 udp_sock.close()
             # 云→端：接收结果（永远TCP）
@@ -964,7 +1037,7 @@ def parse_args():
     cloud.add_argument("--monitor-port", type=int, default=9922, help="带宽监测服务端口")
     cloud.add_argument("--enable-udp", action="store_true", default=True, help="启用UDP有损传输支持")
     cloud.add_argument("--udp-port", type=int, default=9003, help="UDP服务端口")
-    cloud.add_argument("--udp-timeout", type=int, default=5, help="UDP接收超时时间(秒)，默认5秒")
+    cloud.add_argument("--udp-timeout", type=int, default=0.5, help="UDP接收超时时间(秒)，默认0.5秒")
 
     edge = sub.add_parser("edge", help="启动边缘端推理")
     edge.add_argument("--ip", type=str, default="10.58.102.18")
@@ -1026,7 +1099,7 @@ def parse_args():
     edge.add_argument("--compression-qf", type=int, default=80, help="JPEG 压缩 Qf 值 (1-100, 越低压缩越强，默认 80")
     edge.add_argument("--enable-udp", action="store_true", default=True, help="启用UDP有损传输")
     edge.add_argument("--udp-port", type=int, default=9003, help="UDP远端端口")
-    edge.add_argument("--udp-timeout", type=int, default=5, help="UDP远端超时时间(秒)，默认5秒")
+    edge.add_argument("--udp-timeout", type=int, default=0.5, help="UDP远端超时时间(秒)，默认5秒")
 
     return parser.parse_args()
 
@@ -1057,7 +1130,7 @@ if __name__ == "__main__":
                 ip=args.ip,
                 port=args.monitor_port,
                 bandwidth_value=bandwidth_value,
-                interval=5
+                interval=20
             )
             monitor_proc.daemon = True  # 设置为守护进程
             monitor_proc.start()

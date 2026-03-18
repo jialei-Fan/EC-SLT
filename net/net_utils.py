@@ -335,7 +335,7 @@ def recv_data_udp(udp_sock, timeout: int = 5, chunk_size: int = 60000, show: boo
     max_seq_num = -1
     total_size = 0
     lost_count = 0
-    
+    end_received = False
     start_time = time.perf_counter()
     
     while True:
@@ -348,7 +348,9 @@ def recv_data_udp(udp_sock, timeout: int = 5, chunk_size: int = 60000, show: boo
             
             seq_num = struct.unpack("!I", packet[:4])[0]
             chunk_data = packet[4:]
-            
+            if seq_num == 0xFFFFFFFF:
+                end_received = True
+                break
             received_chunks[seq_num] = chunk_data
             max_seq_num = max(max_seq_num, seq_num)
             total_size += len(chunk_data)
